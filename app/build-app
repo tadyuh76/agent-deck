@@ -56,7 +56,42 @@ for size in 16 32 128 256 512; do
   sips -z $((size * 2)) $((size * 2)) "$work/icon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
-codesign --force --deep -s - "$app" 2>/dev/null
+# Signed with this Mac's own Agent Deck certificate, so macOS keeps the app's
+# privacy permissions (Accessibility, Screen Recording) across rebuilds. The
+# certificate lives in its own keychain and is made on the first build.
+keychain="$HOME/Library/Keychains/agent-deck-signing.keychain-db"
+secret="$HOME/Library/Application Support/$executable/signing-key"
+signer="Agent Deck Local Signing"
+identity() { security find-identity "$keychain" 2>/dev/null | awk -v n="$signer" 'index($0, n) { print $2; exit }'; }
+if [[ ! -f "$keychain" || ! -f "$secret" ]]; then
+  security delete-keychain "$keychain" 2>/dev/null || true
+  mkdir -p "${secret:h}"
+  (umask 077; /usr/bin/openssl rand -hex 24 > "$secret")
+  cat > "$work/cert.cnf" <<CNF
+[req]
+distinguished_name=dn
+x509_extensions=v3
+prompt=no
+[dn]
+CN=$signer
+[v3]
+basicConstraints=critical,CA:false
+keyUsage=critical,digitalSignature
+extendedKeyUsage=critical,codeSigning
+CNF
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work/key.pem" -out "$work/cert.pem" \
+    -days 7300 -config "$work/cert.cnf" 2>/dev/null
+  /usr/bin/openssl pkcs12 -export -inkey "$work/key.pem" -in "$work/cert.pem" -out "$work/identity.p12" \
+    -passout pass:deck -name "$signer" 2>/dev/null
+  security create-keychain -p "$(<"$secret")" "$keychain"
+  security set-keychain-settings "$keychain"
+  security unlock-keychain -p "$(<"$secret")" "$keychain"
+  security import "$work/identity.p12" -k "$keychain" -P deck -T /usr/bin/codesign >/dev/null
+  security set-key-partition-list -S apple-tool:,apple: -s -k "$(<"$secret")" "$keychain" >/dev/null 2>&1
+  rm -f "$work/key.pem" "$work/identity.p12"
+fi
+security unlock-keychain -p "$(<"$secret")" "$keychain"
+codesign --force --deep --keychain "$keychain" -s "$(identity)" "$app" 2>/dev/null
 
 # First build: the settings that came with the setup kit (the deck owner's), or
 # else this Mac's iTerm2 settings, without its windows, startup or updates.

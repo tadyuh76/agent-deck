@@ -54,19 +54,50 @@ def title(workspace):
     return 'Deck %d' % number(workspace)
 
 
-def deck_folder(workspace):
-    """Where a deck started by agd run starts its chats, if it has a folder of its own."""
+def deck_record(workspace):
+    """What a deck keeps about itself (deck.json): its folder and the name typed on its tab."""
     try:
         with open(os.path.join(PANELS, workspace, 'deck.json')) as f:
-            return json.load(f).get('folder') or None
-    except (OSError, ValueError, AttributeError):
-        return None
+            record = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def deck_folder(workspace):
+    """Where a deck started by agd run starts its chats, if it has a folder of its own."""
+    return deck_record(workspace).get('folder') or None
+
+
+def own_label(workspace):
+    """A deck's tab before anyone names it: its folder's name, or its number."""
+    folder = deck_folder(workspace)
+    return os.path.basename(folder.rstrip('/')) if folder else title(workspace)
 
 
 def label(workspace):
-    """A deck's tab: its folder's name, or its number."""
-    folder = deck_folder(workspace)
-    return os.path.basename(folder.rstrip('/')) if folder else title(workspace)
+    """A deck's tab: the name typed on it, or else its own."""
+    return deck_record(workspace).get('name') or own_label(workspace)
+
+
+def keep_name(workspace, name):
+    """Remembers the name typed on a deck's tab; its own name needs no remembering."""
+    record = deck_record(workspace)
+    record.pop('name', None)
+    if name and name != own_label(workspace):
+        record['name'] = name
+    directory = os.path.join(PANELS, workspace)
+    path = os.path.join(directory, 'deck.json')
+    if not record:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    with open(os.open(path + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        json.dump(record, f)
+    os.replace(path + '.tmp', path)
 
 
 def deck_look():
@@ -95,6 +126,11 @@ def panel_profile(workspace, slot):
     profile.set_use_custom_command('Yes')
     profile.set_command(program(workspace, 'panel.js', str(slot), '--restore'))
     return profile
+
+
+def zoomed(tab):
+    """Whether a panel fills the deck (Ctrl+B Z); the others are hidden, not gone."""
+    return bool(tab.minimized_sessions)
 
 
 def alive(pid):
@@ -159,6 +195,7 @@ class Deck:
         self.busy = asyncio.Lock()
         self.notices = {}
         self.heals = {}    # workspace -> times panes were put back
+        self.names = {}    # tab id -> the watch on that deck tab's name
         self.checking = False
 
     # Deck windows
@@ -168,7 +205,7 @@ class Deck:
         await self.app.async_refresh()
         live = set()
         recorded = None
-        shown = [s for window in self.app.terminal_windows for tab in window.tabs for s in tab.sessions]
+        shown = [s for window in self.app.terminal_windows for tab in window.tabs for s in tab.all_sessions]
         for session in shown + list(self.app.buried_sessions):
             live.add(session.session_id)
             if session.session_id in self.places:
@@ -181,13 +218,19 @@ class Deck:
         for gone in set(self.places) - live:
             self.places.pop(gone, None)
             self.ttys.pop(gone, None)
+        tabs = {tab.tab_id: workspace for workspace, tab in self.decks().items()}
+        for tab_id in set(self.names) - set(tabs):
+            self.names.pop(tab_id).cancel()
+        for tab_id, workspace in tabs.items():
+            if tab_id not in self.names or self.names[tab_id].done():
+                self.names[tab_id] = asyncio.ensure_future(self.watch_name(tab_id, workspace))
 
     def decks(self):
         """Deck tabs by workspace, in the order of their windows and tabs."""
         found = {}
         for window in self.app.terminal_windows:
             for tab in window.tabs:
-                for session in tab.sessions:
+                for session in tab.all_sessions:
                     place = self.places.get(session.session_id)
                     if place:
                         found.setdefault(place[0], tab)
@@ -211,7 +254,7 @@ class Deck:
 
     def sessions(self, tab):
         by_slot = {}
-        for session in tab.sessions:
+        for session in tab.all_sessions:
             place = self.places.get(session.session_id)
             if place:
                 by_slot[place[1]] = session
@@ -263,11 +306,10 @@ class Deck:
 
     async def session_for(self, tty):
         await self.refresh()
-        for window in self.app.terminal_windows:
-            for tab in window.tabs:
-                for session in tab.sessions:
-                    if await self.tty(session) == tty:
-                        return session
+        shown = [s for window in self.app.terminal_windows for tab in window.tabs for s in tab.all_sessions]
+        for session in shown + list(self.app.buried_sessions):
+            if await self.tty(session) == tty:
+                return session
         raise LookupError('That panel is not open.')
 
     def save(self):
@@ -372,7 +414,7 @@ class Deck:
         await self.app.async_refresh()
         tab = self.decks().get(workspace)
         window = tab and self.window_of(tab)
-        if not window:
+        if not window or zoomed(tab):
             return
         by_slot = self.sessions(tab)
         if set(by_slot) - {0} != set(range(1, 7)):
@@ -384,7 +426,8 @@ class Deck:
         room = (await window.async_get_frame()).size.width - (len(across) - 1) - len(across) * 2 * MARGIN
         width = int(room // cell)
         height = by_slot[1].grid_size.height + by_slot[4].grid_size.height
-        listed = min(LIST_COLUMNS, max(30, width // 4)) if 0 in by_slot else 0
+        # The list needs 40 columns to draw (agent-deck says "Terminal too small" below that).
+        listed = min(LIST_COLUMNS, max(40, width // 4)) if 0 in by_slot else 0
         rest = width - listed
         columns = [rest // 3, rest // 3, rest - 2 * (rest // 3)]
         top = height // 2
@@ -410,7 +453,7 @@ class Deck:
         the deck is removed when nothing runs in it.
         """
         tab = self.decks().get(workspace)
-        if not tab:
+        if not tab or zoomed(tab):
             return
         moved = await self.place_list(workspace, tab)
         if moved:
@@ -418,7 +461,7 @@ class Deck:
             if not tab:
                 return
         by_slot = self.sessions(tab)
-        strays = [s for s in tab.sessions if s.session_id not in self.places]
+        strays = [s for s in tab.all_sessions if s.session_id not in self.places]
         hidden = not list_shown() and self.buried_list(workspace)
         missing = [slot for slot in range(7) if slot not in by_slot and not (slot == 0 and hidden)]
         if not missing and not strays:
@@ -463,10 +506,19 @@ class Deck:
         """Replaces a deck's tab with a new one in its place; its panels reopen their chats."""
         window = self.window_of(tab)
         index = [t.tab_id for t in window.tabs].index(tab.tab_id)
-        for session in tab.sessions:
+        # The deck's list, when it was brought back from hiding, sits in a tab
+        # of its own; the new tab has a list of its own.
+        stray = [s for w in self.app.terminal_windows for t in w.tabs if t.tab_id != tab.tab_id and not zoomed(t)
+                 for s in t.all_sessions if self.places.get(s.session_id) == (workspace, 0)]
+        for session in tab.all_sessions + stray:
             self.places.pop(session.session_id, None)
         await self.create(workspace, window=window, index=index)
         await tab.async_close(force=True)
+        for session in stray:
+            try:
+                await session.async_close(force=True)
+            except Exception as error:
+                log('could not close a list left in a tab: %s' % error)
 
     async def heal_all(self):
         decks = self.decks()
@@ -499,8 +551,8 @@ class Deck:
         except LookupError:
             pass
         if here and here.session_id not in self.places:
-            tab = next(t for w in self.app.terminal_windows for t in w.tabs if any(s.session_id == here.session_id for s in t.sessions))
-            if len(tab.sessions) > 1:
+            tab = next(t for w in self.app.terminal_windows for t in w.tabs if any(s.session_id == here.session_id for s in t.all_sessions))
+            if len(tab.all_sessions) > 1:
                 await here.async_move_to_new_tab()
                 await self.app.async_refresh()
             try:
@@ -628,9 +680,17 @@ class Deck:
         listing = tab and self.sessions(tab).get(0)
         if not listing:
             return {}
-        contents = await listing.async_get_screen_contents()
-        text = '\n'.join(contents.line(i).string for i in range(contents.number_of_lines))
-        if ('RECENT · Alt+V Projects' in text) != (mode == 'recent'):
+        # A list that was hidden may still be starting: wait until it shows.
+        # One that never shows is left in the view it starts in (Recent).
+        shown = None
+        for _ in range(100):
+            contents = await listing.async_get_screen_contents()
+            text = '\n'.join(contents.line(i).string for i in range(contents.number_of_lines))
+            shown = 'recent' if 'RECENT · Alt+V Projects' in text else 'projects' if 'SESSIONS' in text else None
+            if shown:
+                break
+            await asyncio.sleep(0.1)
+        if shown and (shown == 'recent') != (mode == 'recent'):
             await listing.async_send_text('\x1bv')
         await listing.async_activate(select_tab=True, order_window_front=True)
         return {}
@@ -657,6 +717,32 @@ class Deck:
                     place = self.places.get(update.active_session_changed.session_id)
                     if place and place[1] > 0:
                         self.last[place[0]] = place[1]
+
+    async def watch_name(self, tab_id, workspace):
+        """A name typed on a deck's tab is kept, so the deck has it when its tab
+        is made again: when the app opens next, or the deck is rebuilt. A name
+        cleared goes back to the deck's own."""
+        try:
+            async with iterm2.VariableMonitor(self.connection, iterm2.VariableScopes.TAB, 'titleOverrideFormat', tab_id) as monitor:
+                while True:
+                    name = (await monitor.async_get() or '').strip()
+                    tab = self.decks().get(workspace)
+                    if not tab or tab.tab_id != tab_id or name == label(workspace):
+                        continue
+                    if not name:
+                        # A tab that is closing is not a name cleared.
+                        try:
+                            if await tab.async_get_variable('titleOverrideFormat'):
+                                continue
+                        except Exception:
+                            continue
+                    keep_name(workspace, name)
+                    if not name:
+                        await tab.async_set_title(label(workspace))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log('could not follow the name of %s: %s' % (title(workspace), error))
 
     async def watch_connection(self):
         # The API dispatcher can die while its monitors remain blocked. Exit so

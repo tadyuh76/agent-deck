@@ -41,6 +41,8 @@ function codex(account){return withCodex(account.home,async request=>{
   if(!identity)return {status:'signed-out'};
   if(identity.email!==account.email)return {status:'mismatch'};
   const result=await request('account/rateLimits/read',{}),bucket=result.rateLimitsByLimitId?.codex||result.rateLimits;
+  // Conversations continued in other accounts move up in this one's list too.
+  await require('./codex-chats').list(request).catch(()=>{});
   const windows=[bucket?.primary,bucket?.secondary].filter(w=>w&&typeof w.usedPercent==='number').map(w=>({window:w.windowDurationMins===10080?'Week':w.windowDurationMins===300?'5h':w.windowDurationMins>=1440?Math.round(w.windowDurationMins/1440)+'d':Math.round(w.windowDurationMins/60)+'h',used_pct:w.usedPercent,resets_at:new Date(w.resetsAt*1000).toISOString()}));
   return {status:'ready',plan:identity.planType,windows,updated_at:new Date().toISOString()};
 });}

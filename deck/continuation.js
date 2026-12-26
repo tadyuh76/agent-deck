@@ -12,7 +12,8 @@ function run(args,timeout){return new Promise((resolve,reject)=>cp.execFile(deck
 // repeat, so those are tried again; adding and starting chats are not.
 const REPEATABLE=new Set(['list','session show','session set','session set-title-lock','session stop','session archive','remove']);
 const RACED=/stale concurrent|concurrent .*conflict|database is locked|SQLITE_BUSY/i;
-async function cli(args,timeout=30000){
+// Listing every chat takes a while when the Mac is busy.
+async function cli(args,timeout=args[0]==='list'?90000:30000){
   const repeatable=REPEATABLE.has(args[0]==='session'?'session '+args[1]:args[0]);
   for(let attempt=1;;attempt++){
     try{return await run(args,timeout);}
@@ -29,10 +30,11 @@ const byRoom=(a,b)=>b.room-a.room||b.fresh-a.fresh;
 // only rises within a window, so the last numbers seen still show a used-up
 // account until its window resets, even when the latest check failed; a
 // signed-in account whose check failed stays a choice. A subscription that
-// reports no limits is worth trying whenever it is signed in.
-function choices(source,snapshot=usage.read(),now=Date.now()){
+// reports no limits is worth trying whenever it is signed in. With `any`, the
+// chat's own account is one of them.
+function choices(source,snapshot=usage.read(),now=Date.now(),any=false){
   const from=accountOf(source.account);
-  const list=accounts.filter(a=>from&&a.provider===from.provider&&a.slot!==from.slot).map(account=>{
+  const list=accounts.filter(a=>from&&a.provider===from.provider&&(any||a.slot!==from.slot)).map(account=>{
     const value=snapshot.accounts[account.slot],ready=value?.status==='ready',fresh=ready&&!value.unavailable&&now-Date.parse(value.updated_at)<600000;
     const windows=(value?.windows||[]).filter(w=>['5h','7d','Week'].includes(w.window)||(w.window==='7d-model'&&/^opus(?:\s|$)/i.test(w.model||''))).filter(w=>typeof w.used_pct==='number'&&Number.isFinite(w.used_pct)&&Date.parse(w.resets_at)>now);
     const blocked=windows.some(w=>w.used_pct>=100);
@@ -69,12 +71,29 @@ function limitedAt(file){
     return 0;
   }catch{return 0;}finally{if(fd!==undefined)fs.closeSync(fd);}
 }
+// The time Codex stopped this conversation for lack of usage or credits, when
+// that is how its latest turn ended.
+function codexLimitedAt(file){
+  if(!file)return 0;
+  let fd;
+  try{
+    fd=fs.openSync(file,'r');const size=fs.fstatSync(fd).size,length=Math.min(size,512*1024),buffer=Buffer.alloc(length);
+    fs.readSync(fd,buffer,0,length,size-length);
+    const lines=buffer.toString('utf8').split('\n');
+    for(let i=lines.length-1;i>=0;i--){
+      if(!/"type":"(task_started|task_complete|turn_aborted)"/.test(lines[i]))continue;
+      try{const row=JSON.parse(lines[i]);if(row.type==='event_msg')return row.payload.type==='task_complete'&&row.payload.error?.codex_error_info==='usage_limit_exceeded'?Date.parse(row.timestamp)||1:0;}catch{}
+    }
+    return 0;
+  }catch{return 0;}finally{if(fd!==undefined)fs.closeSync(fd);}
+}
 // Limits other tools showed on screen, as the limit router saw them: chat id → time.
 function screenLimits(){try{return JSON.parse(fs.readFileSync(root+'/limit-router.json','utf8')).screens||{};}catch{return {};}}
 // A limit stops this session only if it came after the session started; a
-// moved Claude chat shares its transcript with the one that stopped.
+// moved Claude chat shares its transcript with the one that stopped. A Codex
+// chat whose conversation is not known yet goes by its screen, like other tools.
 function stoppedByLimit(info){
-  const at=info.tool==='claude'?limitedAt(info.transcript_path):screenLimits()[info.id]||0;
+  const at=info.tool==='claude'?limitedAt(info.transcript_path):info.tool==='codex'&&info.transcript_path?codexLimitedAt(info.transcript_path):screenLimits()[info.id]||0;
   return at>Date.parse(info.created_at||0)?at:0;
 }
 
@@ -197,7 +216,12 @@ async function moveChat(info,account,{checkpoint=()=>{},onMoving=()=>{}}={}){
   if(!release)throw new MoveRefused('This chat is already moving to another account.');
   try{
     const elsewhere=await movedElsewhere(info,provider,conversation);
-    if(elsewhere)throw Object.assign(new MoveRefused('This chat already continues on another account.'),{continuesAt:elsewhere.id});
+    if(elsewhere){
+      // This copy was left behind by an earlier move: stop it, so only one
+      // copy writes the conversation and an idle one holds no memory.
+      if(running(info))await cli(['session','stop',info.id,'--json'],60000).catch(()=>{});
+      throw Object.assign(new MoveRefused('This chat already continues on another account.'),{continuesAt:elsewhere.id});
+    }
     onMoving();
     // Named as before, without the number an earlier move added.
     const created=await create(['add',info.path,'-c',account.tool,'-g',info.group,'--account',account.slot,'--no-parent','--json'],account.slot,info.path,(info.title||'New conversation').replace(/ \(\d+\)$/,''),checkpoint);
@@ -263,4 +287,4 @@ function repointPanels(oldId,newId,panes=[],except){
   }
 }
 
-module.exports={cli,running,skipsPermissions,choices,refreshedUsage,limitedAt,stoppedByLimit,create,resend,sending,moveChat,moveToBest,MoveRefused,panesShowing,repointPanels};
+module.exports={cli,running,skipsPermissions,choices,refreshedUsage,limitedAt,codexLimitedAt,stoppedByLimit,create,resend,sending,moveChat,moveToBest,MoveRefused,panesShowing,repointPanels};

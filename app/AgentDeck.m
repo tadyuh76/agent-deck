@@ -76,6 +76,10 @@ static void AgentDeckNote(NSString *text) {
         // Quitting or closing a deck only closes the views; the chats carry on and come back next time.
         @"PromptOnQuit": @NO,
         @"OnlyWhenMoreTabs": @NO,
+        // Terminals live and end with the app. Kept in a helper that outlives
+        // a hung or quit app, they stay open unread, and tmux, writing to a
+        // closing panel, then waits on them with every chat.
+        @"RunJobsInServers": @NO,
         // No offer to move the app; it is installed where it belongs.
         @"moveToApplicationsFolderAlertSuppress": @YES,
         // An iTerm2 update would turn the app back into plain iTerm2; build-app follows updates instead.

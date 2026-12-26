@@ -4,16 +4,17 @@
 // carry on; when no account has room, it says so once and moves the chat as
 // soon as one does. With auto-continue off it says so once and leaves the choice to
 // the chat's panel (Ctrl+B S); switched on later, it moves the chats still
-// waiting. Claude Code chats are seen from their transcripts, other tools from
-// the limit message on their screen. The same pass opens conversations that
+// waiting. Claude Code and Codex chats are seen from their transcripts, other
+// tools from the limit message on their screen. The same pass opens conversations that
 // /resume refused to open from another folder (resume-elsewhere.js). One
 // watcher serves every deck window.
 const fs=require('fs'),path=require('path'),cp=require('child_process');
-const {root,mux,logFile}=require('./paths');
+const {DatabaseSync}=require('node:sqlite');
+const {root,mux,logFile,home}=require('./paths');
 const stateFile=root+'/limit-router.json';
 const env=require('./terminal-env'),accounts=require('./account-registry').accounts,watcher=require('./watcher'),providers=require('./providers'),settings=require('./settings');
-const {cli,running,limitedAt,stoppedByLimit,sending,choices,moveToBest,MoveRefused,panesShowing,repointPanels}=require('./continuation');
-const usage=require('./account-usage'),resumes=require('./resume-elsewhere');
+const {cli,running,limitedAt,codexLimitedAt,stoppedByLimit,sending,choices,moveToBest,MoveRefused,panesShowing,repointPanels}=require('./continuation');
+const usage=require('./account-usage'),resumes=require('./resume-elsewhere'),codexChats=require('./codex-chats');
 // A limit is acted on while fresh; one seen with auto-continue off waits until
 // the plan's 5-hour window would have reset. An account that reached its limit
 // is not tried again for that long; a failed attempt is tried again soon.
@@ -44,8 +45,16 @@ const continues=row=>{const a=accounts.find(a=>a.slot===row.account);return a&&p
 function transcriptRoots(){return [...new Set(accounts.filter(a=>a.tool==='claude').map(a=>{try{return fs.realpathSync(a.home+'/projects');}catch{return null;}}).filter(Boolean))];}
 // The last lines on a chat's screen.
 function screen(row){try{return cp.execFileSync(mux,['-u','-L','agent-deck-managed','capture-pane','-p','-J','-t',row.tmux_session,'-S','-25'],{env,encoding:'utf8',timeout:5000});}catch{return '';}}
-// Chats that may be running; a limit can leave one showing an error.
-const chats=async()=>JSON.parse(await cli(['list','--json'])).filter(r=>!r.archived&&r.status!=='stopped');
+// The conversation a chat's own hook named last.
+const hooked=id=>{try{return JSON.parse(fs.readFileSync(home+'/.local/share/agent-deck/hooks/'+id+'.json','utf8')).session_id;}catch{return '';}};
+// The chats running now, read straight from the deck's records: listing every saved chat is slow.
+async function chats(){
+  let names=[];try{names=cp.execFileSync(mux,['-u','-L','agent-deck-managed','list-sessions','-F','#{session_name}'],{env,encoding:'utf8',timeout:5000}).split('\n').filter(Boolean);}catch{}
+  if(!names.length)return [];
+  const db=new DatabaseSync(home+'/.local/share/agent-deck/profiles/default/state.db',{readOnly:true,timeout:3000});
+  try{return db.prepare('select id,title,tool,account,tmux_session,tool_data from instances where tmux_session in ('+names.map(()=>'?').join()+') and coalesce(archived_at,0)<=0').all(...names).map(({tool_data,...row})=>{let more={};try{more=JSON.parse(tool_data);}catch{}return {...row,claude_session_id:hooked(row.id)||more.claude_session_id||'',codex_session_id:more.codex_session_id||''};});}
+  finally{db.close();}
+}
 
 // The running chat a waiting limit stopped, or null when there is none any
 // more: closed, moved by hand, or carried on.
@@ -148,12 +157,20 @@ function scanTranscripts(state,since,window){
   }
   return changed;
 }
-// Other tools: running chats whose screen ends with their subscription's limit message.
-async function scanScreens(state){
+// Other tools: running chats whose screen ends with their subscription's limit
+// message, or, for Codex, whose transcript says so.
+async function scanScreens(state,window){
   if(!accounts.some(a=>a.tool!=='claude'&&providers.of(a).limitText))return;
   for(const row of await chats()){
     const account=accounts.find(a=>a.slot===row.account);
     if(!account||account.tool==='claude'||!providers.of(account).limitText||row.tool==='claude')continue;
+    const file=row.tool==='codex'?codexChats.fileOf(account.home,row.codex_session_id):'';
+    if(file){
+      const at=codexLimitedAt(file);
+      if(!at){if(state.waiting[row.id]){delete state.waiting[row.id];writeState(state);}}
+      else if(Date.now()-at<=window)wait(state,row.id,at,'screen');
+      continue;
+    }
     const text=screen(row),limited=Boolean(text)&&providers.of(account).limitText.test(text);
     if(!limited){if(state.screens[row.id]){delete state.screens[row.id];delete state.waiting[row.id];writeState(state);}continue;}
     if(!state.screens[row.id]){state.screens[row.id]=Date.now();writeState(state);}
@@ -172,9 +189,9 @@ function watch(){
     try{
       // Switched on: chats a limit stopped in the last five hours carry on too.
       const now=settings.read().autoContinue;
-      const changed=scanTranscripts(state,now&&!auto?started-WAIT:since,now&&!auto?WAIT:FRESH);auto=now;since=started;
+      const window=now&&!auto?WAIT:FRESH,changed=scanTranscripts(state,now&&!auto?started-WAIT:since,window);auto=now;since=started;
       await resumes.scan(changed,state.handled,()=>writeState(state));
-      if(started-screensAt>=6000){screensAt=started;await scanScreens(state);}
+      if(started-screensAt>=6000||window===WAIT){screensAt=started;codexChats.sync();await scanScreens(state,window);}
       await settle(state);
     }catch(error){log(error.message);}
     finally{busy=false;}

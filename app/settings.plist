@@ -1209,12 +1209,18 @@
 	<false/>
 	<key>QuitWhenAllWindowsClosed</key>
 	<false/>
+	<key>RunJobsInServers</key>
+	<false/>
 	<key>SoundForEsc</key>
 	<false/>
 	<key>SplitPaneDimmingAmount</key>
 	<real>0.10312632429929991</real>
+	<key>UKCrashReporterLastCrashReportDate</key>
+	<real>1795107968.0</real>
 	<key>VisualIndicatorForEsc</key>
 	<false/>
+	<key>findMode_iTerm</key>
+	<integer>0</integer>
 	<key>moveToApplicationsFolderAlertSuppress</key>
 	<true/>
 </dict>

@@ -16,6 +16,8 @@ __PROFILES__
   max_concurrent = 0
 
 [codex]
+  # Each chat runs on its own: Codex's background server would hide which conversation it holds.
+  command = "codex --no-daemon"
   yolo_mode = __SKIP_PERMISSIONS__
 
 [gemini]
@@ -48,7 +50,7 @@ __PROFILES__
   icon = "◉"
   dangerous_mode = __SKIP_PERMISSIONS__
   dangerous_flag = "--dangerously-allow-all"
-# Antigravity (agy), through its account switcher while auto-continue is on.
+# Antigravity (agy), through its account switcher, on the chat account's Google accounts.
 [tools.agy]
   command = "__DECK__/agy-chat"
   icon = "◈"

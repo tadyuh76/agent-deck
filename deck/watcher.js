@@ -1,4 +1,4 @@
-// The deck's background watchers (panel-labels.js, limit-router.js): one copy
+// The deck's background watchers (panel-labels.js, limit-router.js, reaper.js): one copy
 // of each serves every deck window. A watcher stops when the deck's code
 // changes, and each deck's list starts any watcher that is not running, so a
 // change reaches them without anyone restarting anything.

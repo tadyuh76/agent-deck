@@ -74,6 +74,8 @@ function usualKey(letter,tty){
   const commands={d:['detach-client','-t',tty],r:['refresh-client','-t',tty],z:['resize-pane','-Z','-t',pane],n:['next-window','-t',name],l:['last-window','-t',name],s:['choose-tree','-Zs','-t',pane],w:['choose-tree','-Zw','-t',pane]};
   if(commands[letter])managed(...commands[letter]);
 }
+// Cleaning up after chats is this Mac's own choice, and not part of a shared deck.
+function tidy(){if(fs.existsSync(root+'/reaper.js'))require('./reaper').start();}
 // Shortcuts and routing on the chats' tmux server. Idempotent; each list runs it.
 function configure() {
   cp.execFileSync(mux,['-u','-L','agent-deck-managed','start-server',';','set-option','-s','exit-empty','off',';','set-environment','-g','LANG',env.LANG,';','set-environment','-g','LC_CTYPE',env.LC_CTYPE,';','set-environment','-g','LC_ALL',env.LC_ALL],{env,timeout:5000,stdio:['ignore','pipe','pipe']});
@@ -81,6 +83,7 @@ function configure() {
   managed('set-hook','-g','client-attached[50]','run-shell -b '+JSON.stringify(quietCommand(`${root}/workspace.js route #{client_pid} #{session_name}`)));
   require('./panel-labels').start();
   require('./limit-router').start();
+  tidy();
 }
 // Another copy of the deck on this Mac (a setup test) shares the chats' tmux
 // server and can point the shortcuts at itself; a watcher stops for a code
@@ -90,6 +93,7 @@ function keepConfigured(){
   if(!hook.includes(root+'/workspace.js'))return configure();
   require('./panel-labels').start();
   require('./limit-router').start();
+  tidy();
 }
 // macOS prints this for every program the list starts; it says nothing.
 const NOISE=/MallocStackLogging: can't turn off malloc stack logging because it was not enabled/;
@@ -102,7 +106,18 @@ function dashboard(args){
   // An account added or renamed shows in the list once it starts again with it.
   const registry=require('./account-registry');let child;
   registry.onChange(()=>child?.kill());
+  // A change to the deck's code reaches the list: it starts again with it.
+  const startedOn=require('./watcher').codeStamp();
+  setInterval(()=>{if(require('./watcher').codeStamp()!==startedOn){child?.kill();process.exit(75);}},5000).unref();
+  // A hidden list shows nothing, and one list keeps every chat's state
+  // current, so while lists are hidden only the first open deck runs its list;
+  // the others start as the list is shown again.
+  const keeper=()=>{try{return JSON.parse(fs.readFileSync(root+'/open-decks.json','utf8')).open.slice().sort((a,b)=>deckNumber(a)-deckNumber(b))[0]||session;}catch{return session;}};
+  const needed=()=>settings.read().showList!==false||keeper()===session;
+  setInterval(()=>{if(!needed())child?.kill();else if(!child)run();},1000).unref();
   const run=()=>{
+    if(child||!needed())return;
+    process.stdout.write('\x1b[2J\x1b[H');
     child=cp.spawn(deck,args,{stdio:['inherit','inherit','pipe'],env:{...env,AGENT_DECK_HOME:root,AGENTDECK_ACCOUNT_LABELS:registry.labels()}});
     let pending='';
     child.stderr.on('data',data=>{
@@ -111,10 +126,11 @@ function dashboard(args){
       if(kept.length)fs.appendFileSync(logFile,kept.join('\n')+'\n');
     });
     child.on('error',error=>fs.appendFileSync(logFile,'Dashboard: '+error.message+'\n'));
-    child.on('exit',()=>{if(process.ppid===1)process.exit(0);setTimeout(run,700);});
+    child.on('exit',()=>{child=null;if(process.ppid===1)process.exit(0);setTimeout(run,700);});
   };
   run();
 }
+const deckNumber=workspace=>workspace==='claude-desk'?1:Number(workspace.split('-').pop());
 // agd run [folder]: a new deck, in the terminal it runs in when that is a tab
 // of the Agent Deck app, or else in a new tab there. A folder is found in the
 // default folder (agd run my-app), or else from where agd runs; ./ and ../

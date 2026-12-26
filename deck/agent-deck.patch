@@ -1,8 +1,112 @@
-diff --git a/cmd/agent-deck/session_cmd.go b/cmd/agent-deck/session_cmd.go
-index 248a4a5..dbbbd0c 100644
---- a/cmd/agent-deck/session_cmd.go
-+++ b/cmd/agent-deck/session_cmd.go
-@@ -2015,6 +2015,12 @@ func handleSessionShow(profile string, args []string) {
+diff --git a/cmd/agent-deck/harness_cmd.go b/cmd/agent-deck/harness_cmd.go
+index edb740d..9388c5b 100644
+--- a/cmd/agent-deck/harness_cmd.go
++++ b/cmd/agent-deck/harness_cmd.go
+@@ -15,8 +15,10 @@ import (
+ 	"regexp"
+ 	"sort"
+ 	"strings"
++	"syscall"
+ 	"time"
+ 
++	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
+ 	"github.com/asheshgoplani/agent-deck/internal/childenv"
+ 	"github.com/asheshgoplani/agent-deck/internal/harness"
+ 	"github.com/asheshgoplani/agent-deck/internal/quota"
+@@ -435,7 +437,7 @@ func codexRateLimits(codexHome string) (windows []limitWindowJSON, updated time.
+ 	}
+ 	var list []fi
+ 	for _, f := range files {
+-		if info, err := os.Stat(f); err == nil {
++		if info, err := os.Stat(f); err == nil && !sharedFile(info) {
+ 			list = append(list, fi{f, info.ModTime()})
+ 		}
+ 	}
+@@ -448,6 +450,13 @@ func codexRateLimits(codexHome string) (windows []limitWindowJSON, updated time.
+ 	return nil, time.Time{}, false
+ }
+ 
++// sharedFile reports a rollout linked into several homes: a conversation the
++// accounts share, whose last frame may be another account's.
++func sharedFile(info os.FileInfo) bool {
++	st, ok := info.Sys().(*syscall.Stat_t)
++	return ok && st.Nlink > 1
++}
++
+ func lastRateLimits(path string) ([]limitWindowJSON, bool) {
+ 	file, err := os.Open(path)
+ 	if err != nil {
+@@ -501,6 +510,44 @@ func lastRateLimits(path string) ([]limitWindowJSON, bool) {
+ 	return out, len(out) > 0
+ }
+ 
++// checkedCodexLimits reads what the deck's own usage check last heard from
++// OpenAI for each account slot (account-usage.json). Rollouts cannot tell:
++// accounts share their conversations, so the newest frame in a home may be
++// another account's.
++func checkedCodexLimits() map[string]limitAccountJSON {
++	dir, err := agentpaths.ConfigDir()
++	if err != nil {
++		return nil
++	}
++	path := filepath.Join(dir, "account-usage.json")
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return nil
++	}
++	var report struct {
++		Accounts map[string]struct {
++			UpdatedAt string            `json:"updated_at"`
++			Windows   []limitWindowJSON `json:"windows"`
++		} `json:"accounts"`
++	}
++	if json.Unmarshal(data, &report) != nil {
++		return nil
++	}
++	out := map[string]limitAccountJSON{}
++	for name, a := range report.Accounts {
++		if len(a.Windows) == 0 {
++			continue
++		}
++		for i := range a.Windows {
++			if a.Windows[i].Window == "Week" {
++				a.Windows[i].Window = "weekly"
++			}
++		}
++		out[name] = limitAccountJSON{Windows: a.Windows, UpdatedAt: a.UpdatedAt, Source: path}
++	}
++	return out
++}
++
+ func codexLimits(cfg *session.UserConfig, now time.Time) []limitAccountJSON {
+ 	home, _ := os.UserHomeDir()
+ 	type slot struct{ name, dir string }
+@@ -520,13 +567,19 @@ func codexLimits(cfg *session.UserConfig, now time.Time) []limitAccountJSON {
+ 		add("default", env)
+ 	}
+ 	add("default", sandboxguard.Must("Codex home (~/.codex)", filepath.Join(home, ".codex")))
++	checked := checkedCodexLimits()
+ 	var out []limitAccountJSON
+ 	for _, s := range slots {
+ 		if info, err := os.Stat(s.dir); err != nil || !info.IsDir() {
+ 			continue
+ 		}
+ 		acc := limitAccountJSON{Harness: "codex", Name: s.name, Windows: []limitWindowJSON{}, Source: "last token_count in " + filepath.Join(s.dir, "sessions")}
+-		if w, t, ok := codexRateLimits(s.dir); ok {
++		w, t, ok := codexRateLimits(s.dir)
++		if c, found := checked[s.name]; found {
++			w, ok, acc.Source = c.Windows, true, c.Source
++			t, _ = time.Parse(time.RFC3339, c.UpdatedAt)
++		}
++		if ok {
+ 			for i := range w {
+ 				if t, err := time.Parse(time.RFC3339, w[i].ResetsAt); err == nil && !t.After(now) {
+ 					w[i].Expired = true
+diff --git a/cmd/agent-deck/session_show_set_cmd.go b/cmd/agent-deck/session_show_set_cmd.go
+index 33a997c..5f3b6d6 100644
+--- a/cmd/agent-deck/session_show_set_cmd.go
++++ b/cmd/agent-deck/session_show_set_cmd.go
+@@ -216,6 +216,12 @@ func handleSessionShow(profile string, args []string) {
  	if inst.Tool == "opencode" {
  		jsonData["opencode_session_id"] = inst.OpenCodeSessionID
  	}
@@ -16,11 +120,11 @@ index 248a4a5..dbbbd0c 100644
  		jsonData["claude_session_id"] = inst.ClaudeSessionID
  		jsonData["can_restart"] = inst.CanRestart()
 diff --git a/internal/session/env.go b/internal/session/env.go
-index bfd6939..82d8da7 100644
+index c46e541..6a605fb 100644
 --- a/internal/session/env.go
 +++ b/internal/session/env.go
-@@ -142,6 +142,17 @@ func (i *Instance) buildEnvSourceCommand() string {
- 		sources = append(sources, inlineEnv)
+@@ -165,6 +165,17 @@ func (i *Instance) buildEnvSourceCommand() string {
+ 		sources = append(sources, i.offloadInlineEnv(launchEnvKindTool, inlineEnv))
  	}
  
 +	// 6b. The account's own env ([profiles.X].env), for any tool: keeps each
@@ -36,9 +140,9 @@ index bfd6939..82d8da7 100644
 +
  	// 7. Conductor-specific env (highest priority, overrides tool env)
  	if conductorEnv := i.getConductorEnv(ignoreMissing); conductorEnv != "" {
- 		sources = append(sources, conductorEnv)
+ 		sources = append(sources, i.offloadInlineEnv(launchEnvKindConductor, conductorEnv))
 diff --git a/internal/session/groups.go b/internal/session/groups.go
-index 452bbc7..0c870c9 100644
+index 7164e3d..6a4cb98 100644
 --- a/internal/session/groups.go
 +++ b/internal/session/groups.go
 @@ -36,7 +36,8 @@ const (
@@ -51,34 +155,6 @@ index 452bbc7..0c870c9 100644
  )
  
  // Item represents a single item in the flattened group tree view
-diff --git a/internal/session/list_status.go b/internal/session/list_status.go
-index d057d69..76d116c 100644
---- a/internal/session/list_status.go
-+++ b/internal/session/list_status.go
-@@ -2,9 +2,11 @@ package session
- 
- import "github.com/asheshgoplani/agent-deck/internal/tmux"
- 
--// CLIStatusCandidates avoids probing each stopped session separately. A stopped
--// row with no tmux session in a complete socket listing retains its stored
--// status; an indeterminate listing also retains it, marked as cached.
-+// CLIStatusCandidates avoids probing each stopped or errored session
-+// separately. Such a row with no tmux session in a complete socket listing
-+// retains its stored status; an indeterminate listing also retains it, marked
-+// as cached. Errored rows pile up as old chats end, and probing each one made
-+// every listing slower than the last.
- func CLIStatusCandidates(instances []*Instance) ([]*Instance, map[*Instance]bool) {
- 	refresh := make([]*Instance, 0, len(instances))
- 	cached := make(map[*Instance]bool)
-@@ -13,7 +15,7 @@ func CLIStatusCandidates(instances []*Instance) ([]*Instance, map[*Instance]bool
- 		if inst == nil {
- 			continue
- 		}
--		if inst.Status != StatusStopped {
-+		if inst.Status != StatusStopped && inst.Status != StatusError {
- 			refresh = append(refresh, inst)
- 			continue
- 		}
 diff --git a/internal/session/native_title.go b/internal/session/native_title.go
 new file mode 100644
 index 0000000..6127424
@@ -449,11 +525,249 @@ index 0000000..6127424
 +	}
 +	return false
 +}
+diff --git a/internal/session/storage.go b/internal/session/storage.go
+index e4831b5..800d169 100644
+--- a/internal/session/storage.go
++++ b/internal/session/storage.go
+@@ -7,6 +7,7 @@ import (
+ 	"log/slog"
+ 	"os"
+ 	"path/filepath"
++	"reflect"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -259,6 +260,93 @@ type Storage struct {
+ 	dbPath  string     // Path to state.db (for change detection)
+ 	profile string     // The profile this storage is for
+ 	mu      sync.Mutex // Protects operations during transition
++	// rowMemo holds, per session, the stored row of the last load and the row
++	// its instance converted back to. A list reloads every session whenever
++	// any one changes; an unchanged row under the same config converts back to
++	// the same row, so that conversion is reused instead of redone.
++	rowMemo map[string]instanceRowMemo
++	// toolDataMemo holds the plain values read out of each tool_data blob of
++	// the last load, keyed by the blob and the row's tmux session (the launch
++	// decision is trusted only for the session it names); a pair seen again
++	// is not parsed again.
++	toolDataMemo map[string]toolDataReads
++}
++
++// toolDataReads are the plain values a load reads out of one tool_data blob.
++type toolDataReads struct {
++	IdleTimeoutSecs           int64
++	Favorite                  bool
++	SubcommandPassthrough     bool
++	TrackCommandExit          bool
++	PiSocketExported          bool
++	LaunchedTool              string
++	IdentityInjectionDisabled bool
++	ConductorName             string
++	ContextLevel              string
++	QueuedMessage             string
++	PromptSuggestions         string
++	WaitTimeout               string
++	IntendedSwitch            *IntendedSwitch // shared by loads: copied before use
++	LimitVerdictResetAt       time.Time
++	ClaudeSessionIDUnverified bool
++	LastStartedAt             time.Time
++	GenericSessionID          string
++	GenericDetectedAt         time.Time
++	GenericSessionTool        string
++	GenericSessionCommand     string
++	GenericSessionLocation    string
++	LastActivityAt            time.Time
++	HookLag                   hookLagRecord
++	DeepSeekTask              string
++	HermesSessionID           string
++	HermesDetectedAt          time.Time
++	SupersededBy              string
++	Supersedes                string
++}
++
++func toolDataReadsKey(r *statedb.InstanceRow) string {
++	return string(r.ToolData) + "\x00" + r.TmuxSession
++}
++
++func readToolData(r *statedb.InstanceRow) toolDataReads {
++	td := r.ToolData
++	piSocketExported, launchedTool := ReadLaunchDecisionFromToolData(td, r.TmuxSession)
++	return toolDataReads{
++		IdleTimeoutSecs:           ReadIdleTimeoutSecsFromToolData(td),
++		Favorite:                  ReadFavoriteFromToolData(td),
++		SubcommandPassthrough:     ReadSubcommandPassthroughFromToolData(td),
++		TrackCommandExit:          readTrackCommandExitFromToolData(td),
++		PiSocketExported:          piSocketExported,
++		LaunchedTool:              launchedTool,
++		IdentityInjectionDisabled: ReadIdentityInjectionDisabledFromToolData(td),
++		ConductorName:             ReadConductorNameFromToolData(td),
++		ContextLevel:              ReadContextLevelFromToolData(td),
++		QueuedMessage:             ReadQueuedMessageFromToolData(td),
++		PromptSuggestions:         ReadPromptSuggestionsFromToolData(td),
++		WaitTimeout:               ReadWaitTimeoutFromToolData(td),
++		IntendedSwitch:            ReadIntendedSwitchFromToolData(td),
++		LimitVerdictResetAt:       ReadLimitVerdictResetFromToolData(td),
++		ClaudeSessionIDUnverified: ReadClaudeSessionUnverifiedFromToolData(td),
++		LastStartedAt:             ReadLastStartedAtFromToolData(td),
++		GenericSessionID:          ReadGenericSessionIDFromToolData(td),
++		GenericDetectedAt:         ReadGenericDetectedAtFromToolData(td),
++		GenericSessionTool:        genericScopeTool(td),
++		GenericSessionCommand:     genericScopeCommand(td),
++		GenericSessionLocation:    genericScopeLocation(td),
++		LastActivityAt:            ReadLastActivityAtFromToolData(td),
++		HookLag:                   ReadHookLagFromToolData(td),
++		DeepSeekTask:              ReadDeepSeekTaskFromToolData(td),
++		HermesSessionID:           ReadHermesSessionIDFromToolData(td),
++		HermesDetectedAt:          ReadHermesDetectedAtFromToolData(td),
++		SupersededBy:              ReadCrossHarnessSupersededByFromToolData(td),
++		Supersedes:                ReadCrossHarnessSupersedesFromToolData(td),
++	}
++}
++
++type instanceRowMemo struct {
++	stored   *statedb.InstanceRow
++	original *statedb.InstanceRow
++	config   *UserConfig
+ }
+ 
+ // NewStorageWithProfile creates a storage instance for a specific profile.
+@@ -1468,6 +1556,10 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
+ 		storageLog.Debug("load_db_not_initialized", slog.String("profile", s.profile))
+ 		return []*Instance{}, nil, nil, nil
+ 	}
++	// Every session reads the config several times while it converts; one
++	// read serves the whole load.
++	config, release := pinUserConfig()
++	defer release()
+ 
+ 	// Load from SQLite
+ 	queryStarted := time.Now()
+@@ -1482,7 +1574,19 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
+ 	data := &StorageData{
+ 		Instances: make([]*InstanceData, len(dbRows)),
+ 	}
++	nextReads := make(map[string]toolDataReads, len(dbRows))
+ 	for i, r := range dbRows {
++		readsKey := toolDataReadsKey(r)
++		reads, ok := s.toolDataMemo[readsKey]
++		if !ok {
++			reads = readToolData(r)
++		}
++		nextReads[readsKey] = reads
++		var intendedSwitch *IntendedSwitch
++		if reads.IntendedSwitch != nil {
++			copied := *reads.IntendedSwitch
++			intendedSwitch = &copied
++		}
+ 		claudeSID, claudeAt,
+ 			geminiSID, geminiAt,
+ 			geminiYolo, geminiModel,
+@@ -1556,36 +1660,37 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
+ 			PluginChannelLinkDisabled: pluginChannelLinkDisabled,
+ 			AutoLinkedChannels:        autoLinkedChannels,
+ 			Color:                     color,
+-			IdleTimeoutSecs:           ReadIdleTimeoutSecsFromToolData(r.ToolData),
+-			Favorite:                  ReadFavoriteFromToolData(r.ToolData),
+-			SubcommandPassthrough:     ReadSubcommandPassthroughFromToolData(r.ToolData),
+-			TrackCommandExit:          readTrackCommandExitFromToolData(r.ToolData),
+-			PiSocketExported:          rowPiSocketExported(r),
+-			LaunchedTool:              rowLaunchedTool(r),
+-			IdentityInjectionDisabled: ReadIdentityInjectionDisabledFromToolData(r.ToolData),
+-			ConductorName:             ReadConductorNameFromToolData(r.ToolData),
+-			ContextLevel:              ReadContextLevelFromToolData(r.ToolData),
+-			QueuedMessage:             ReadQueuedMessageFromToolData(r.ToolData),
+-			PromptSuggestions:         ReadPromptSuggestionsFromToolData(r.ToolData),
+-			WaitTimeout:               ReadWaitTimeoutFromToolData(r.ToolData),
+-			IntendedSwitch:            ReadIntendedSwitchFromToolData(r.ToolData),
+-			LimitVerdictResetAt:       ReadLimitVerdictResetFromToolData(r.ToolData),
+-			ClaudeSessionIDUnverified: ReadClaudeSessionUnverifiedFromToolData(r.ToolData),
+-			LastStartedAt:             ReadLastStartedAtFromToolData(r.ToolData),
+-			GenericSessionID:          ReadGenericSessionIDFromToolData(r.ToolData),
+-			GenericDetectedAt:         ReadGenericDetectedAtFromToolData(r.ToolData),
+-			GenericSessionTool:        genericScopeTool(r.ToolData),
+-			GenericSessionCommand:     genericScopeCommand(r.ToolData),
+-			GenericSessionLocation:    genericScopeLocation(r.ToolData),
+-			LastActivityAt:            ReadLastActivityAtFromToolData(r.ToolData),
+-			HookLag:                   ReadHookLagFromToolData(r.ToolData),
+-			DeepSeekTask:              ReadDeepSeekTaskFromToolData(r.ToolData),
+-			HermesSessionID:           ReadHermesSessionIDFromToolData(r.ToolData),
+-			HermesDetectedAt:          ReadHermesDetectedAtFromToolData(r.ToolData),
+-			SupersededBy:              ReadCrossHarnessSupersededByFromToolData(r.ToolData),
+-			Supersedes:                ReadCrossHarnessSupersedesFromToolData(r.ToolData),
++			IdleTimeoutSecs:           reads.IdleTimeoutSecs,
++			Favorite:                  reads.Favorite,
++			SubcommandPassthrough:     reads.SubcommandPassthrough,
++			TrackCommandExit:          reads.TrackCommandExit,
++			PiSocketExported:          reads.PiSocketExported,
++			LaunchedTool:              reads.LaunchedTool,
++			IdentityInjectionDisabled: reads.IdentityInjectionDisabled,
++			ConductorName:             reads.ConductorName,
++			ContextLevel:              reads.ContextLevel,
++			QueuedMessage:             reads.QueuedMessage,
++			PromptSuggestions:         reads.PromptSuggestions,
++			WaitTimeout:               reads.WaitTimeout,
++			IntendedSwitch:            intendedSwitch,
++			LimitVerdictResetAt:       reads.LimitVerdictResetAt,
++			ClaudeSessionIDUnverified: reads.ClaudeSessionIDUnverified,
++			LastStartedAt:             reads.LastStartedAt,
++			GenericSessionID:          reads.GenericSessionID,
++			GenericDetectedAt:         reads.GenericDetectedAt,
++			GenericSessionTool:        reads.GenericSessionTool,
++			GenericSessionCommand:     reads.GenericSessionCommand,
++			GenericSessionLocation:    reads.GenericSessionLocation,
++			LastActivityAt:            reads.LastActivityAt,
++			HookLag:                   reads.HookLag,
++			DeepSeekTask:              reads.DeepSeekTask,
++			HermesSessionID:           reads.HermesSessionID,
++			HermesDetectedAt:          reads.HermesDetectedAt,
++			SupersededBy:              reads.SupersededBy,
++			Supersedes:                reads.Supersedes,
+ 		}
+ 	}
++	s.toolDataMemo = nextReads
+ 
+ 	// Convert groups
+ 	data.Groups = make([]*GroupData, len(dbGroups))
+@@ -1625,12 +1730,22 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
+ 		for _, row := range dbRows {
+ 			byID[row.ID] = row
+ 		}
++		memo := make(map[string]instanceRowMemo, len(instances))
+ 		for _, inst := range instances {
+-			original, convertErr := instanceToRow(inst)
+-			if convertErr != nil {
+-				return nil, nil, nil, convertErr
+-			}
+ 			stored := byID[inst.ID]
++			var original *statedb.InstanceRow
++			if last, ok := s.rowMemo[inst.ID]; ok && stored != nil && last.config == config && reflect.DeepEqual(last.stored, stored) {
++				original = statedb.CloneInstanceRow(last.original)
++			} else {
++				converted, convertErr := instanceToRow(inst)
++				if convertErr != nil {
++					return nil, nil, nil, convertErr
++				}
++				original = converted
++			}
++			if stored != nil {
++				memo[inst.ID] = instanceRowMemo{stored: statedb.CloneInstanceRow(stored), original: statedb.CloneInstanceRow(original), config: config}
++			}
+ 			if stored != nil && stored.GroupPath == DefaultGroupName {
+ 				// Known legacy normalization is migration intent, not an incidental
+ 				// display difference. Commit membership with the group's path move.
+@@ -1638,6 +1753,7 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
+ 			}
+ 			s.rememberInstanceSnapshot(inst, original, stored)
+ 		}
++		s.rowMemo = memo
+ 		groupsByPath := make(map[string]*statedb.GroupRow, len(dbGroups))
+ 		for _, row := range dbGroups {
+ 			groupsByPath[row.Path] = row
 diff --git a/internal/session/userconfig.go b/internal/session/userconfig.go
-index 02fa1a3..4e67422 100644
+index 78ae2e1..c12ee07 100644
 --- a/internal/session/userconfig.go
 +++ b/internal/session/userconfig.go
-@@ -1180,6 +1180,10 @@ type ProfileSettings struct {
+@@ -1443,6 +1443,10 @@ type ProfileSettings struct {
  	Codex ProfileCodexSettings `toml:"codex,omitempty"`
  	// DeepSeek defines DeepSeek Harness overrides for a specific profile.
  	DeepSeek ProfileDeepSeekSettings `toml:"deepseek,omitempty"`
@@ -464,11 +778,48 @@ index 02fa1a3..4e67422 100644
  	// Costs defines profile-specific cost-tracking overrides.
  	// Nil pointer means "no [profiles.<name>.costs] block in TOML"; the
  	// resolver falls through to global [costs] settings.
+@@ -4610,6 +4614,21 @@ var (
+ 	userConfigCacheMu    sync.RWMutex
+ )
+ 
++// userConfigPins counts bulk operations in progress that read the config once
++// up front (pinUserConfig); while any runs, LoadUserConfig returns the cached
++// config without looking at the file again.
++var userConfigPins atomic.Int32
++
++// pinUserConfig reads the config once and keeps serving that read until the
++// returned release is called. A list reload converts every session, and each
++// conversion reads the config several times; without the pin every read
++// resolved and stat'ed config.toml again.
++func pinUserConfig() (*UserConfig, func()) {
++	config, _ := LoadUserConfig()
++	userConfigPins.Add(1)
++	return config, func() { userConfigPins.Add(-1) }
++}
++
+ // GetUserConfigPath returns the path to the user config file
+ func GetUserConfigPath() (string, error) {
+ 	return agentpaths.EffectiveConfigPath(UserConfigFileName)
+@@ -4621,6 +4640,14 @@ func GetUserConfigPath() (string, error) {
+ // editing ~/.agent-deck/config.toml by hand while the TUI is running) are
+ // picked up on the next call without a manual ClearUserConfigCache.
+ func LoadUserConfig() (*UserConfig, error) {
++	if userConfigPins.Load() > 0 {
++		userConfigCacheMu.RLock()
++		if userConfigCache != nil {
++			defer userConfigCacheMu.RUnlock()
++			return userConfigCache, userConfigCacheErr
++		}
++		userConfigCacheMu.RUnlock()
++	}
+ 	configPath, pathErr := GetUserConfigPath()
+ 
+ 	// Stat the file once up front so both the fast-path and the slow-path
 diff --git a/internal/statedb/statedb.go b/internal/statedb/statedb.go
-index a1a3628..0dd2af9 100644
+index ad5528b..a5e54b7 100644
 --- a/internal/statedb/statedb.go
 +++ b/internal/statedb/statedb.go
-@@ -1585,16 +1585,25 @@ func (s *StateDB) writeHarnessSessionBinding(id, sessionID, harness string, dete
+@@ -1655,16 +1655,25 @@ func (s *StateDB) writeHarnessSessionBinding(id, sessionID, harness string, dete
  			return err
  		}
  		defer func() { _ = tx.Rollback() }()
@@ -496,10 +847,10 @@ index a1a3628..0dd2af9 100644
  			return err
  		}
 diff --git a/internal/termreply/filter.go b/internal/termreply/filter.go
-index f8c61d9..712ff63 100644
+index d786ef2..e45acac 100644
 --- a/internal/termreply/filter.go
 +++ b/internal/termreply/filter.go
-@@ -110,6 +110,14 @@ func (f *Filter) Active() bool {
+@@ -176,6 +176,14 @@ func (f *Filter) Active() bool {
  	return f.pendingEsc || f.mode != filterModeIdle || len(f.sequenceBuf) > 0
  }
  
@@ -514,7 +865,7 @@ index f8c61d9..712ff63 100644
  func isEscapeStringIntroducer(b byte) bool {
  	switch b {
  	case operatingSystemCommandByte,
-@@ -257,6 +265,11 @@ func (f *Filter) Consume(src []byte, armed bool, final bool) []byte {
+@@ -343,6 +351,11 @@ func (f *Filter) Consume(src []byte, armed bool, final bool) []byte {
  			continue
  
  		case filterModeCollectCSI:
@@ -526,59 +877,6 @@ index f8c61d9..712ff63 100644
  			f.sequenceBuf = append(f.sequenceBuf, b)
  			if !isSequenceFinalByte(b) {
  				continue
-diff --git a/internal/tmux/patterns.go b/internal/tmux/patterns.go
-index c9e5e93..799268a 100644
---- a/internal/tmux/patterns.go
-+++ b/internal/tmux/patterns.go
-@@ -5,6 +5,7 @@ import (
- 	"log/slog"
- 	"regexp"
- 	"strings"
-+	"sync"
- 
- 	"github.com/asheshgoplani/agent-deck/internal/logging"
- )
-@@ -478,11 +479,31 @@ func SpinnerRuneSet() []rune {
- // CompilePatterns compiles raw string patterns into ready-to-use ResolvedPatterns.
- // Patterns prefixed with "re:" are compiled as regex. Invalid regex patterns are
- // logged as warnings and skipped (never crash).
-+// compiledPatterns caches CompilePatterns results by pattern content. Every
-+// session reload rebuilds every instance, and recompiling identical regexps
-+// for hundreds of instances on each reload dominated the list's CPU.
-+// ResolvedPatterns is never mutated after compilation, so sharing is safe.
-+var compiledPatterns sync.Map
-+
- func CompilePatterns(raw *RawPatterns) (*ResolvedPatterns, error) {
- 	if raw == nil {
- 		return nil, fmt.Errorf("nil RawPatterns")
- 	}
-+	key := strings.Join([]string{
-+		strings.Join(raw.BusyPatterns, "\x00"),
-+		strings.Join(raw.PromptPatterns, "\x00"),
-+		strings.Join(raw.SpinnerChars, "\x00"),
-+		strings.Join(raw.WhimsicalWords, "\x00"),
-+	}, "\x01")
-+	if cached, ok := compiledPatterns.Load(key); ok {
-+		return cached.(*ResolvedPatterns), nil
-+	}
-+	resolved := compilePatterns(raw)
-+	compiledPatterns.Store(key, resolved)
-+	return resolved, nil
-+}
- 
-+func compilePatterns(raw *RawPatterns) *ResolvedPatterns {
- 	resolved := &ResolvedPatterns{}
- 
- 	// Split busy patterns into strings vs regex
-@@ -551,7 +572,7 @@ func CompilePatterns(raw *RawPatterns) (*ResolvedPatterns, error) {
- 		}
- 	}
- 
--	return resolved, nil
-+	return resolved
- }
- 
- // buildSpinnerCharClass builds a regex character class from spinner char strings.
 diff --git a/internal/ui/deck_changes.go b/internal/ui/deck_changes.go
 new file mode 100644
 index 0000000..5f8c4b7
@@ -981,6 +1279,40 @@ index 0000000..5f8c4b7
 +	}
 +	return "…/" + dir + "/" + name
 +}
+diff --git a/internal/ui/dup_row_footer_frame_test.go b/internal/ui/dup_row_footer_frame_test.go
+index d2815c7..3cfa990 100644
+--- a/internal/ui/dup_row_footer_frame_test.go
++++ b/internal/ui/dup_row_footer_frame_test.go
+@@ -14,7 +14,7 @@ import (
+ 
+ // The 2026-09-23 v1.16.16 frame: "conductors" and its first child drawn twice
+ // at the top of a 200x60 deck with eight local groups, four collapsed remotes
+-// (sbbox selected, retry hint on), and the health budget warning in the footer.
++// (sbbox selected, retry hint on), and a warning line in the footer.
+ // These tests replay successive frames of that shape through Bubble Tea's real
+ // renderer into a terminal model, toggling the footer and landing remote
+ // refreshes between frames, and check what is physically on screen.
+@@ -128,9 +128,9 @@ func dupFrameRefresh(h *Home, name string, n, gen int) {
+ func dupFrameFooter(on bool) func(*Home) {
+ 	return func(h *Home) {
+ 		if on {
+-			h.healthWarningText, h.healthWarningAt = "Health: status pass exceeds 250 ms budget", time.Now()
++			h.setError(fmt.Errorf("Health: status pass exceeds 250 ms budget"))
+ 		} else {
+-			h.healthWarningText = ""
++			h.clearError()
+ 		}
+ 	}
+ }
+@@ -157,7 +157,7 @@ func dupFrameSequence(t *testing.T, h *Home, steps []dupFrameStep) (frames, mark
+ 	return frames, markers, names
+ }
+ 
+-// footerAndRefreshSteps: the health footer toggles and remote listings land
++// footerAndRefreshSteps: the footer warning toggles and remote listings land
+ // between frames, with sbbox selected throughout.
+ var footerAndRefreshSteps = []dupFrameStep{
+ 	{"steady", func(*Home) {}},
 diff --git a/internal/ui/embedded_sidebar.go b/internal/ui/embedded_sidebar.go
 index ccd6a51..255c1c7 100644
 --- a/internal/ui/embedded_sidebar.go
@@ -1152,6 +1484,19 @@ index ccd6a51..255c1c7 100644
  	for len(metadataLines) < metadataCount {
  		metadataLines = append(metadataLines, "")
  	}
+diff --git a/internal/ui/finding1_health_session_count_test.go b/internal/ui/finding1_health_session_count_test.go
+index 7aa6283..979ba0a 100644
+--- a/internal/ui/finding1_health_session_count_test.go
++++ b/internal/ui/finding1_health_session_count_test.go
+@@ -1,7 +1,7 @@
+ package ui
+ 
+ // Review round 2, finding 1, 2026-09-18: backgroundStatusUpdate's deferred
+-// health.RecordStatusPass/queueHealthWarning call still fed session_count the
++// health.RecordStatusPass call still fed session_count the
+ // raw h.instances snapshot length, so health --json / doctor --json disagreed
+ // with status --json / list --json (which both derive from
+ // session.VisibleInstances) whenever an archived cross-harness source was
 diff --git a/internal/ui/group_dialog.go b/internal/ui/group_dialog.go
 index 40a5a41..26c71e1 100644
 --- a/internal/ui/group_dialog.go
@@ -1192,10 +1537,10 @@ index 40a5a41..26c71e1 100644
  	// to widen the centred JoinVertical below past the box, so every centred
  	// label (title, tabs, Name, Default Path) wrapped mid-phrase.
 diff --git a/internal/ui/help.go b/internal/ui/help.go
-index 7bc6468..5a1a7c0 100644
+index ff381f5..b7cb6bc 100644
 --- a/internal/ui/help.go
 +++ b/internal/ui/help.go
-@@ -309,6 +309,7 @@ func (h *HelpOverlay) View() string {
+@@ -345,6 +345,7 @@ func (h *HelpOverlay) View() string {
  		navigationItems = append(navigationItems,
  			[2]string{"Enter", "Attach to session / toggle group"},
  			[2]string{"Shift+Enter", "Open session in new iTerm window (macOS)"},
@@ -1204,10 +1549,10 @@ index 7bc6468..5a1a7c0 100644
  	}
  
 diff --git a/internal/ui/home.go b/internal/ui/home.go
-index e9e32cf..a4d50fd 100644
+index 25983bc..7878768 100644
 --- a/internal/ui/home.go
 +++ b/internal/ui/home.go
-@@ -263,6 +263,21 @@ type Home struct {
+@@ -255,6 +255,22 @@ type Home struct {
  	focusedSessionName string         // tmux name of the cursor-selected session (focusMu)
  	focusMu            sync.Mutex     // protects focusedSessionName for the reconciler goroutine
  
@@ -1225,11 +1570,12 @@ index e9e32cf..a4d50fd 100644
 +	recentPending          map[string]recentMove    // the section a conversation is heading to, and since when
 +	nativeTitleSyncRunning bool
 +	nativeTitleSyncAt      time.Time
++	nativeMissing          map[string]time.Time // chats at rest with no conversation file, by when that was last seen
 +
  	// headless is true when running `web --no-tui`: no bubbletea loop ever
  	// boots, so the in-memory instances/groupTree are never populated by the
  	// TUI's loadSessions cycle. The WebMutator hydrates them from storage on
-@@ -365,7 +380,7 @@ type Home struct {
+@@ -388,7 +404,7 @@ type Home struct {
  	previewMode         PreviewMode            // What to show in preview pane (both, output-only, analytics-only)
  	groupViewMode       session.GroupViewMode  // List partition: normal, active-on-top, populated-on-top (cycled by hotkey 't')
  	timeFilter          session.TimeFilterMode // Recency filter: all, today, 3 days, 7 days, 30 days (cycled by hotkey '*')
@@ -1238,7 +1584,7 @@ index e9e32cf..a4d50fd 100644
  	compactSidebar      bool                   // Narrow session rail; manual split resizing opts out
  	embeddedLayout      bool                   // Embedded terminal layout; false preserves classic interaction
  	sidebarDensity      string                 // Embedded sidebar rows per session: full (3), compact (2), minimal (1), auto
-@@ -724,10 +739,7 @@ type Home struct {
+@@ -765,10 +781,7 @@ type Home struct {
  	// One of session.FooterCurated (default), FooterFull, FooterCompact, or
  	// FooterMinimal. Cached so every render of a frame agrees. Additive/opt-in:
  	// it only changes WHAT the footer advertises, never a keybinding.
@@ -1250,7 +1596,7 @@ index e9e32cf..a4d50fd 100644
  
  	// attachOnCreate, when true, makes creating a session via the new-session
  	// dialog attach to the new session's pane immediately instead of only
-@@ -1097,6 +1109,7 @@ type uiState struct {
+@@ -1198,6 +1211,7 @@ type uiState struct {
  }
  
  type selectedItemIdentity struct {
@@ -1258,16 +1604,155 @@ index e9e32cf..a4d50fd 100644
  	groupPath       string
  	sessionID       string
  	creatingID      string
-@@ -2042,7 +2055,7 @@ func NewHomeWithProfileAndMode(profile string) *Home {
- 		insertBatchDuration:       defaultInsertBatchDuration,
- 		insertOpenKeySender:       defaultInsertOpenKeySender,
- 		cursor:                    0,
--		sidebarMode:               sidebarGrouped,
-+		sidebarMode:               sidebarFlat,
- 		compactSidebar:            false,
- 		embeddedLayout:            false,
- 		sidebarDensity:            session.DefaultSidebarDensity,
-@@ -3133,37 +3146,28 @@ func (h *Home) moveCursorToSession(sessionID string) {
+@@ -1680,9 +1694,6 @@ func (h *Home) backgroundStatusUpdate() {
+ 		visibleCount := len(session.VisibleInstances(instances))
+ 		health.RecordStatusPass(elapsed, visibleCount, calls)
+ 		optiming.Since("tui.status_pass", totalStart)
+-		if health.Enabled() {
+-			h.queueHealthWarning(elapsed, visibleCount, calls)
+-		}
+ 	}()
+ 
+ 	// Claim reconciliation: decide which sessions THIS instance polls. This
+@@ -2201,10 +2212,17 @@ func (h *Home) refreshAttachedSessionStatus(sessionID string) {
+ // component or the appropriate handler and returns the updated model plus any
+ // commands to run. Update wraps it to add cross-cutting concerns.
+ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
+-	h.consumeHealthWarning()
+ 	var cmds []tea.Cmd
+ 
+ 	switch msg := msg.(type) {
++	case workspacePanelOpenedMsg:
++		if msg.err != nil {
++			h.setError(msg.err)
++		}
++		return h, nil
++	case nativeTitleSyncMsg:
++		h.applyNativeTitleSync(msg)
++		return h, nil
+ 	case quitMsg:
+ 		// Execute final shutdown logic after splash delay
+ 		return h, h.performFinalShutdown(bool(msg))
+@@ -2731,7 +2749,8 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
+ 
+ 			// Restore state if provided (from auto-reload)
+ 			if msg.restoreState != nil {
+-				h.restoreState(*msg.restoreState)
++				// An auto-reload is a background change: the list keeps its scroll.
++				h.keepingViewport(func() { h.restoreState(*msg.restoreState) })
+ 				// #746: re-run --select after auto-reload. The very first
+ 				// loadSessionsMsg may fire before the storage watcher has
+ 				// observed a session that `launch --json` just persisted,
+@@ -2742,8 +2761,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
+ 				// populated — this is our retry window. The helper is
+ 				// idempotent: it no-ops after the first successful match,
+ 				// so normal navigation is not overridden.
+-				h.applyInitialSelection()
+-				h.syncViewport()
++				if h.applyInitialSelection() {
++					h.syncViewport()
++				}
+ 			} else {
+ 				h.rebuildFlatItems()
+ 				// #709: --select takes precedence over the persisted cursor for
+@@ -4732,9 +4752,8 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
+ 			now = time.Now()
+ 		}
+ 		filterExpired := h.timeFilter != session.TimeFilterAll && !h.nextTimeFilterExpiry.IsZero() && !now.Before(h.nextTimeFilterExpiry)
+-		if h.groupViewMode != session.GroupViewNormal || filterExpired {
+-			selectedBefore := h.captureSelectedItemIdentity()
+-			h.rebuildFlatItemsPreservingSelectionAt(selectedBefore, now)
++		if h.groupViewMode != session.GroupViewNormal || (h.sidebarMode == sidebarFlat && !h.isNavigating && time.Since(h.lastClickTime) >= doubleClickThreshold) || filterExpired {
++			h.rebuildInPlace(now)
+ 		}
+ 
+ 		// Auto-dismiss errors after 5 seconds
+@@ -4952,7 +4971,8 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
+ 		// restarted (update --check --json).
+ 		h.maybeWriteHeartbeat(now)
+ 
+-		cmds := []tea.Cmd{h.tick(), previewCmd, remoteFetchCmd, remoteLatencyCmd, h.syncRemotePaneWatch(), updateCheckCmd, binaryProbeCmd, autoRestartCmd, h.askDialog.PollCmd(now)}
++		h.trackSeen(now)
++		cmds := []tea.Cmd{h.tick(), previewCmd, remoteFetchCmd, remoteLatencyCmd, h.syncRemotePaneWatch(), updateCheckCmd, binaryProbeCmd, autoRestartCmd, h.askDialog.PollCmd(now), h.startNativeTitleSync(now)}
+ 		if h.fullRepaint {
+ 			cmds = append(cmds, tea.ClearScreen)
+ 		}
+@@ -5359,6 +5379,11 @@ func (h *Home) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+ 		if h.flatItems[itemIndex].Type == session.ItemTypeDivider {
+ 			return h, nil
+ 		}
++		if h.flatItems[itemIndex].Type == session.ItemTypeShowMore {
++			h.cursor = itemIndex
++			h.showMoreRecent()
++			return h, nil
++		}
+ 
+ 		h.lastUserInputTime = time.Now()
+ 
+@@ -5733,6 +5758,10 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+ 	case "enter":
+ 		if h.cursor < len(h.flatItems) {
+ 			item := h.flatItems[h.cursor]
++			if item.Type == session.ItemTypeShowMore {
++				h.showMoreRecent()
++				return h, nil
++			}
+ 			if item.Type == session.ItemTypeRemoteSession && item.RemoteSession != nil {
+ 				// Shared with `session focus --remote --attach` (#2704).
+ 				return h, h.openRemoteSessionRow(item.RemoteName, item.RemoteSession)
+@@ -6622,9 +6651,6 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+ 		return h, nil
+ 
+ 	case "alt+v":
+-		if !h.embeddedLayout {
+-			return h, nil
+-		}
+ 		selectedBefore := h.captureSelectedItemIdentity()
+ 		if h.sidebarMode == sidebarGrouped {
+ 			h.sidebarMode = sidebarFlat
+@@ -7087,6 +7113,9 @@ func (h *Home) attachSelectedLegacy() tea.Cmd {
+ 		if item.Session == nil {
+ 			return nil
+ 		}
++		if command := workspacePanelCommand(item.Session.ID); command != nil {
++			return command
++		}
+ 		if !h.sessionExistsForUI(item.Session) {
+ 			if !h.hasActiveAnimation(item.Session.ID) {
+ 				h.resumingSessions[item.Session.ID] = time.Now()
+@@ -8246,7 +8275,7 @@ func (h *Home) renderSessionItem(
+ 	listWidth int,
+ ) {
+ 	inst := item.Session
+-	if h.embeddedLayout && listWidth >= embeddedCardMinWidth {
++	if listWidth >= embeddedCardMinWidth {
+ 		instState, ok := snapshot[inst.ID]
+ 		if !ok {
+ 			instState = h.getSessionRenderState(inst)
+@@ -8300,6 +8329,9 @@ func (h *Home) renderSessionItem(
+ 	} else if item.IsLastInGroup {
+ 		treeConnector = treeLast
+ 	}
++	if h.sidebarMode == sidebarFlat {
++		treeConnector = ""
++	}
+ 
+ 	// Status indicator with consistent sizing. rowStatusGlyph maps the coarse
+ 	// status (plus the Honest-Status-v2 error substates) to a glyph, and forces
+diff --git a/internal/ui/home_flatitems.go b/internal/ui/home_flatitems.go
+index 8b904e7..75d65b1 100644
+--- a/internal/ui/home_flatitems.go
++++ b/internal/ui/home_flatitems.go
+@@ -140,7 +140,7 @@ func (h *Home) sessionHasWindows(item session.Item) bool {
+ // list emits every session by design, so a fold key or badge there would
+ // flip state nothing reads (CodeRabbit, #2636).
+ func (h *Home) sessionHasChildren(item session.Item) bool {
+-	if h.embeddedLayout && h.sidebarMode == sidebarFlat {
++	if h.sidebarMode == sidebarFlat {
+ 		return false
+ 	}
+ 	return h.sessionChildCount(item) > 0
+@@ -240,37 +240,28 @@ func (h *Home) moveCursorToSession(sessionID string) {
  }
  
  // skipDivider nudges the cursor off a non-selectable divider row in the given
@@ -1318,7 +1803,7 @@ index e9e32cf..a4d50fd 100644
  	}
  }
  
-@@ -3244,6 +3248,8 @@ func (h *Home) captureSelectedItemIdentity() selectedItemIdentity {
+@@ -351,6 +342,8 @@ func (h *Home) captureSelectedItemIdentity() selectedItemIdentity {
  	item := h.flatItems[h.cursor]
  	identity := selectedItemIdentity{windowIndex: -1}
  	switch item.Type {
@@ -1327,7 +1812,7 @@ index e9e32cf..a4d50fd 100644
  	case session.ItemTypeGroup:
  		identity.groupPath = item.Path
  	case session.ItemTypeSession:
-@@ -3282,6 +3288,9 @@ func (h *Home) restoreSelectedItemIdentity(identity selectedItemIdentity) bool {
+@@ -389,6 +382,9 @@ func (h *Home) restoreSelectedItemIdentity(identity selectedItemIdentity) bool {
  		case identity.groupPath != "" && item.Type == session.ItemTypeGroup && item.Path == identity.groupPath:
  			h.cursor = i
  			return true
@@ -1337,16 +1822,16 @@ index e9e32cf..a4d50fd 100644
  		case identity.remoteSessionID != "" && item.Type == session.ItemTypeRemoteSession && item.RemoteSession != nil && item.RemoteName == identity.remoteName && item.RemoteSession.ID == identity.remoteSessionID:
  			h.cursor = i
  			return true
-@@ -3327,7 +3336,7 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
- 	h.jumpBuffer = ""
- 
- 	allItems := h.groupTree.Flatten()
+@@ -436,7 +432,7 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
+ 	startStatusFilter, startTimeFilter := h.statusFilter, h.timeFilter
+ 	parentFolds, foldsFiltered := h.partitionParentFolds(now)
+ 	allItems := h.groupTree.FlattenWithParentFolds(parentFolds)
 -	if h.embeddedLayout && h.sidebarMode == sidebarFlat {
 +	if h.sidebarMode == sidebarFlat {
  		allItems = flatSidebarItemsFromTree(h.groupTree)
  	}
  
-@@ -3499,7 +3508,7 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
+@@ -658,7 +654,7 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
  	// Partition into top/bottom sections by view mode (active-on-top / populated-on-top).
  	// Runs after filtering/scoping but before window injection so windows follow
  	// their parent session into whichever section it lands in.
@@ -1355,16 +1840,31 @@ index e9e32cf..a4d50fd 100644
  		// Activity is computed from the full tree (collapse-agnostic) so a
  		// collapsed-but-populated group's header is placed by its real contents,
  		// not by the (absent) session rows under a collapsed header. It honors the
-@@ -3569,7 +3578,7 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
+@@ -728,10 +724,13 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
  	h.remoteHeaderCounts = make(map[string]remoteHeaderCount)
  	if len(remotes) > 0 {
  		collapsed := h.remoteGroupsCollapsed
 -		if h.embeddedLayout && h.sidebarMode == sidebarFlat {
++		viewMode := h.groupViewMode
 +		if h.sidebarMode == sidebarFlat {
  			// Flat presentation has no headers to reopen hidden descendants.
  			// Keep the saved folds for the next switch to grouped presentation.
  			collapsed = nil
-@@ -3614,8 +3623,8 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
++			// Recent orders rows itself; view-mode sections apply to groups.
++			viewMode = session.GroupViewNormal
+ 		}
+ 		for _, remoteName := range remoteNames {
+ 			sessions := remotes[remoteName]
+@@ -760,7 +759,7 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
+ 			// empty local group; any filter or the archived view hides them.
+ 			showEmptyGroups := !viewArchived && h.timeFilter == session.TimeFilterAll && h.statusFilter == ""
+ 			// #2947: "Active on top" splits each remote's own section too.
+-			rows := buildRemoteFlatItemsForViewMode(remoteName, sessions, collapsed, h.remoteSessionOrder.forRemote(remoteName), remoteGroupLists[remoteName], showEmptyGroups, h.groupViewMode, h.viewModeOpts)
++			rows := buildRemoteFlatItemsForViewMode(remoteName, sessions, collapsed, h.remoteSessionOrder.forRemote(remoteName), remoteGroupLists[remoteName], showEmptyGroups, viewMode, h.viewModeOpts)
+ 			for _, row := range rows {
+ 				// An empty group's header has no session to count; give it
+ 				// a zero entry so the renderer never falls back to a scan.
+@@ -774,8 +773,8 @@ func (h *Home) rebuildFlatItemsAt(now time.Time) {
  		}
  	}
  
@@ -1375,7 +1875,7 @@ index e9e32cf..a4d50fd 100644
  	}
  
  	// Pre-compute root group numbers for O(1) hotkey lookup (replaces O(n) loop in renderGroupItem).
-@@ -3773,6 +3782,13 @@ func (h *Home) syncViewport() {
+@@ -934,6 +933,13 @@ func (h *Home) syncViewport() {
  	if h.cursor < h.viewOffset {
  		h.viewOffset = h.cursor
  	}
@@ -1389,7 +1889,7 @@ index e9e32cf..a4d50fd 100644
  	if h.viewOffset >= len(h.flatItems) {
  		h.viewOffset = len(h.flatItems) - 1
  	}
-@@ -3797,9 +3813,13 @@ func (h *Home) syncViewport() {
+@@ -958,9 +964,13 @@ func (h *Home) syncViewport() {
  		h.viewOffset++
  	}
  
@@ -1406,166 +1906,24 @@ index e9e32cf..a4d50fd 100644
  	toEndHeight := h.sidebarItemsHeightWithLines(h.flatItems, h.viewOffset, len(h.flatItems), sidebarWidth, rowLines)
  	for h.viewOffset > 0 {
  		candidate := h.viewOffset - 1
-@@ -6445,9 +6465,6 @@ func (h *Home) backgroundStatusUpdate() {
- 		// health/doctor sample even though status/list already agree.
- 		visibleCount := len(session.VisibleInstances(instances))
- 		health.RecordStatusPass(elapsed, visibleCount, calls)
--		if health.Enabled() {
--			h.queueHealthWarning(elapsed, visibleCount, calls)
--		}
- 	}()
- 
- 	// Claim reconciliation: decide which sessions THIS instance polls. This
-@@ -7384,11 +7401,7 @@ func (h *Home) processStatusUpdate(req statusUpdateRequest) {
- 	h.refreshSessionRenderSnapshot(instancesCopy)
- }
- 
--// Update implements tea.Model. It delegates to updateInner and, when
--// fullRepaint is enabled, appends tea.ClearScreen on KeyMsg and mouse-wheel
--// MouseMsg events to prevent incremental-redraw drift between the tick-based
--// clears (issue #607). Under the default (full_repaint = false) this wrapper
--// is a pass-through — no regression for users who never opt in.
-+// Update implements tea.Model and keeps input handling on the event loop.
- func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
- 	// Terminal reads may combine rapid printable keystrokes. Route them in
- 	// order so a shortcut can open the text field that receives the tail.
-@@ -7411,28 +7424,7 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
- 		defer input.FinishInput(receipt)
- 	}
- 	defer h.recordFocusedSession()
--	model, cmd := h.updateInner(msg)
--	if !h.fullRepaint {
--		return model, cmd
--	}
--	switch m := msg.(type) {
--	case tea.KeyMsg:
--		_ = m
--		return model, appendClearScreen(cmd)
--	case tea.MouseMsg:
--		if m.Button == tea.MouseButtonWheelUp || m.Button == tea.MouseButtonWheelDown {
--			return model, appendClearScreen(cmd)
--		}
--	}
--	return model, cmd
--}
--
--// appendClearScreen batches tea.ClearScreen onto cmd, preserving nil-safety.
--func appendClearScreen(cmd tea.Cmd) tea.Cmd {
--	if cmd == nil {
--		return tea.ClearScreen
--	}
--	return tea.Batch(cmd, tea.ClearScreen)
-+	return h.updateInner(msg)
- }
- 
- // updateInner is the core Bubble Tea update routine for Home. It dispatches a
-@@ -7440,10 +7432,17 @@ func appendClearScreen(cmd tea.Cmd) tea.Cmd {
- // component or the appropriate handler and returns the updated model plus any
- // commands to run. Update wraps it to add cross-cutting concerns.
- func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
--	h.consumeHealthWarning()
- 	var cmds []tea.Cmd
- 
- 	switch msg := msg.(type) {
-+	case workspacePanelOpenedMsg:
-+		if msg.err != nil {
-+			h.setError(msg.err)
-+		}
-+		return h, nil
-+	case nativeTitleSyncMsg:
-+		h.applyNativeTitleSync(msg)
-+		return h, nil
- 	case quitMsg:
- 		// Execute final shutdown logic after splash delay
- 		return h, h.performFinalShutdown(bool(msg))
-@@ -7917,7 +7916,8 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
- 
- 			// Restore state if provided (from auto-reload)
- 			if msg.restoreState != nil {
--				h.restoreState(*msg.restoreState)
-+				// An auto-reload is a background change: the list keeps its scroll.
-+				h.keepingViewport(func() { h.restoreState(*msg.restoreState) })
- 				// #746: re-run --select after auto-reload. The very first
- 				// loadSessionsMsg may fire before the storage watcher has
- 				// observed a session that `launch --json` just persisted,
-@@ -7928,8 +7928,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
- 				// populated — this is our retry window. The helper is
- 				// idempotent: it no-ops after the first successful match,
- 				// so normal navigation is not overridden.
--				h.applyInitialSelection()
--				h.syncViewport()
-+				if h.applyInitialSelection() {
-+					h.syncViewport()
-+				}
- 			} else {
- 				h.rebuildFlatItems()
- 				// #709: --select takes precedence over the persisted cursor for
-@@ -9784,9 +9785,8 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
- 			now = time.Now()
- 		}
- 		filterExpired := h.timeFilter != session.TimeFilterAll && !h.nextTimeFilterExpiry.IsZero() && !now.Before(h.nextTimeFilterExpiry)
--		if h.groupViewMode != session.GroupViewNormal || filterExpired {
--			selectedBefore := h.captureSelectedItemIdentity()
--			h.rebuildFlatItemsPreservingSelectionAt(selectedBefore, now)
-+		if h.groupViewMode != session.GroupViewNormal || (h.sidebarMode == sidebarFlat && !h.isNavigating && time.Since(h.lastClickTime) >= doubleClickThreshold) || filterExpired {
-+			h.rebuildInPlace(now)
- 		}
- 
- 		// Auto-dismiss errors after 5 seconds
-@@ -10007,7 +10007,8 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
- 		// restarted (update --check --json).
- 		h.maybeWriteHeartbeat(now)
- 
--		cmds := []tea.Cmd{h.tick(), previewCmd, remoteFetchCmd, remoteLatencyCmd, h.syncRemotePaneWatch(), updateCheckCmd, binaryProbeCmd, autoRestartCmd}
-+		h.trackSeen(now)
-+		cmds := []tea.Cmd{h.tick(), previewCmd, remoteFetchCmd, remoteLatencyCmd, h.syncRemotePaneWatch(), updateCheckCmd, binaryProbeCmd, autoRestartCmd, h.startNativeTitleSync(now)}
- 		if h.fullRepaint {
- 			cmds = append(cmds, tea.ClearScreen)
- 		}
-@@ -11351,6 +11352,11 @@ func (h *Home) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
- 		if h.flatItems[itemIndex].Type == session.ItemTypeDivider {
- 			return h, nil
- 		}
-+		if h.flatItems[itemIndex].Type == session.ItemTypeShowMore {
-+			h.cursor = itemIndex
-+			h.showMoreRecent()
-+			return h, nil
-+		}
- 
- 		h.lastUserInputTime = time.Now()
- 
-@@ -11755,6 +11761,10 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
- 	case "enter":
- 		if h.cursor < len(h.flatItems) {
- 			item := h.flatItems[h.cursor]
-+			if item.Type == session.ItemTypeShowMore {
-+				h.showMoreRecent()
-+				return h, nil
-+			}
- 			if !h.embeddedLayout && (item.Type == session.ItemTypeSession || item.Type == session.ItemTypeWindow || item.Type == session.ItemTypeRemoteSession) {
- 				return h, h.attachSelectedLegacy()
- 			}
-@@ -12724,9 +12734,6 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
- 		return h, nil
- 
- 	case "alt+v":
--		if !h.embeddedLayout {
--			return h, nil
--		}
- 		selectedBefore := h.captureSelectedItemIdentity()
- 		if h.sidebarMode == sidebarGrouped {
- 			h.sidebarMode = sidebarFlat
-@@ -13169,6 +13176,9 @@ func (h *Home) attachSelectedLegacy() tea.Cmd {
- 		if item.Session == nil {
- 			return nil
- 		}
-+		if command := workspacePanelCommand(item.Session.ID); command != nil {
-+			return command
-+		}
- 		if !h.sessionExistsForUI(item.Session) {
- 			if !h.hasActiveAnimation(item.Session.ID) {
- 				h.resumingSessions[item.Session.ID] = time.Now()
-@@ -15376,10 +15386,8 @@ func (h *Home) applyUIState(state uiState) {
+diff --git a/internal/ui/home_new.go b/internal/ui/home_new.go
+index 48bb78a..3f7aacb 100644
+--- a/internal/ui/home_new.go
++++ b/internal/ui/home_new.go
+@@ -208,7 +208,7 @@ func NewHomeWithProfileAndMode(profile string) *Home {
+ 		insertBatchDuration:       defaultInsertBatchDuration,
+ 		insertOpenKeySender:       defaultInsertOpenKeySender,
+ 		cursor:                    0,
+-		sidebarMode:               sidebarGrouped,
++		sidebarMode:               sidebarFlat,
+ 		compactSidebar:            false,
+ 		embeddedLayout:            false,
+ 		sidebarDensity:            session.DefaultSidebarDensity,
+diff --git a/internal/ui/home_persist.go b/internal/ui/home_persist.go
+index 7ce8655..5575659 100644
+--- a/internal/ui/home_persist.go
++++ b/internal/ui/home_persist.go
+@@ -541,10 +541,8 @@ func (h *Home) applyUIState(state uiState) {
  	if h.groupViewMode < session.GroupViewNormal || h.groupViewMode >= session.GroupViewModeCount {
  		h.groupViewMode = session.GroupViewNormal
  	}
@@ -1578,7 +1936,58 @@ index e9e32cf..a4d50fd 100644
  	if h.embeddedLayout {
  		h.compactSidebar = !state.SidebarWidthCustomized
  	}
-@@ -18612,6 +18620,9 @@ func (h *Home) countSessionStatuses() (running, waiting, idle, stopped, errored
+diff --git a/internal/ui/home_update.go b/internal/ui/home_update.go
+index d27454a..f996004 100644
+--- a/internal/ui/home_update.go
++++ b/internal/ui/home_update.go
+@@ -4,11 +4,7 @@ import (
+ 	tea "github.com/charmbracelet/bubbletea"
+ )
+ 
+-// Update implements tea.Model. It delegates to updateInner and, when
+-// fullRepaint is enabled, appends tea.ClearScreen on KeyMsg and mouse-wheel
+-// MouseMsg events to prevent incremental-redraw drift between the tick-based
+-// clears (issue #607). Under the default (full_repaint = false) this wrapper
+-// is a pass-through — no regression for users who never opt in.
++// Update implements tea.Model and keeps input handling on the event loop.
+ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+ 	// Terminal reads may combine rapid printable keystrokes. Route them in
+ 	// order so a shortcut can open the text field that receives the tail.
+@@ -35,29 +31,9 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+ 	if queued := h.takeOnboardingCmds(); queued != nil {
+ 		cmd = tea.Batch(cmd, queued)
+ 	}
+-	if !h.fullRepaint {
+-		return model, cmd
+-	}
+-	switch m := msg.(type) {
+-	case tea.KeyMsg:
+-		_ = m
+-		return model, appendClearScreen(cmd)
+-	case tea.MouseMsg:
+-		if m.Button == tea.MouseButtonWheelUp || m.Button == tea.MouseButtonWheelDown {
+-			return model, appendClearScreen(cmd)
+-		}
+-	}
+ 	return model, cmd
+ }
+ 
+-// appendClearScreen batches tea.ClearScreen onto cmd, preserving nil-safety.
+-func appendClearScreen(cmd tea.Cmd) tea.Cmd {
+-	if cmd == nil {
+-		return tea.ClearScreen
+-	}
+-	return tea.Batch(cmd, tea.ClearScreen)
+-}
+-
+ // hookCleanupCmd keeps best-effort filesystem cleanup outside Update. Registry
+ // failures return nil cleanup, preserving the handler's existing error logging.
+ func hookCleanupCmd(cleanup func(), done chan struct{}) tea.Cmd {
+diff --git a/internal/ui/home_view_frame.go b/internal/ui/home_view_frame.go
+index 50a5e23..173a850 100644
+--- a/internal/ui/home_view_frame.go
++++ b/internal/ui/home_view_frame.go
+@@ -222,6 +222,9 @@ func (h *Home) countSessionStatuses() (running, waiting, idle, stopped, errored
  // renderFilterBar renders the quick filter pills
  // Format: [All] [● Running 2] [◐ Waiting 1] [○ Idle 5] [■ Stopped 1] [✕ Error 1]
  func (h *Home) renderFilterBar() string {
@@ -1588,17 +1997,17 @@ index e9e32cf..a4d50fd 100644
  	running, waiting, idle, stopped, errored := h.countSessionStatuses()
  
  	// Pill styling
-@@ -19320,9 +19331,6 @@ func (h *Home) renderFrame() string {
+@@ -1002,9 +1005,6 @@ func (h *Home) renderFrame() string {
  	} else {
  		helpBar = h.renderHelpBar()
  	}
 -	if warning := h.renderHealthWarning(); warning != "" {
 -		helpBar = warning
 -	}
- 	b.WriteString(helpBar)
- 
- 	// Debug performance overlay (AGENTDECK_DEBUG=1 only)
-@@ -20220,7 +20228,11 @@ func (h *Home) renderStackedLayout(totalHeight int) string {
+ 	// A live session-reference pick (ASK-111) owns the bar: its hint line is
+ 	// the only place that says what Enter will do.
+ 	if !h.insertMode && h.sessionRefPicking() {
+@@ -1698,7 +1698,11 @@ func (h *Home) renderStackedLayout(totalHeight int) string {
  	b.WriteString("\n")
  
  	// Preview (full width)
@@ -1611,7 +2020,11 @@ index e9e32cf..a4d50fd 100644
  	previewContent := h.renderPreviewPane(h.width, previewHeight-2) // -2 for title
  	previewContent = ensureExactHeight(previewContent, previewHeight-2)
  	b.WriteString(previewTitle)
-@@ -21722,6 +21734,8 @@ func (h *Home) renderItem(
+diff --git a/internal/ui/home_view_list.go b/internal/ui/home_view_list.go
+index 618d9f7..15cff94 100644
+--- a/internal/ui/home_view_list.go
++++ b/internal/ui/home_view_list.go
+@@ -290,6 +290,8 @@ func (h *Home) renderItem(
  		h.renderRemoteSessionItemAtWidth(b, item, selected, listWidth)
  	case session.ItemTypeDivider:
  		h.renderDivider(b, item)
@@ -1620,7 +2033,7 @@ index e9e32cf..a4d50fd 100644
  	}
  }
  
-@@ -21733,6 +21747,15 @@ func (h *Home) renderDivider(b *strings.Builder, item session.Item) {
+@@ -301,6 +303,15 @@ func (h *Home) renderDivider(b *strings.Builder, item session.Item) {
  		width = 12
  	}
  	var line string
@@ -1636,26 +2049,11 @@ index e9e32cf..a4d50fd 100644
  	if item.DividerLabel != "" {
  		text := "─ " + item.DividerLabel + " "
  		remaining := width - cellWidth(text)
-@@ -21966,7 +21989,7 @@ func (h *Home) renderSessionItem(
- 	listWidth int,
- ) {
- 	inst := item.Session
--	if h.embeddedLayout && listWidth >= embeddedCardMinWidth {
-+	if listWidth >= embeddedCardMinWidth {
- 		instState, ok := snapshot[inst.ID]
- 		if !ok {
- 			instState = h.getSessionRenderState(inst)
-@@ -22020,6 +22043,9 @@ func (h *Home) renderSessionItem(
- 	} else if item.IsLastInGroup {
- 		treeConnector = treeLast
- 	}
-+	if h.sidebarMode == sidebarFlat {
-+		treeConnector = ""
-+	}
- 
- 	// Status indicator with consistent sizing. rowStatusGlyph maps the coarse
- 	// status (plus the Honest-Status-v2 error substates) to a glyph, and forces
-@@ -23303,6 +23329,9 @@ func (h *Home) renderPreviewPane(width, height int) string {
+diff --git a/internal/ui/home_view_preview.go b/internal/ui/home_view_preview.go
+index 7fac4a1..d61f115 100644
+--- a/internal/ui/home_view_preview.go
++++ b/internal/ui/home_view_preview.go
+@@ -740,6 +740,9 @@ func (h *Home) renderPreviewPane(width, height int) string {
  	if h.embeddedMode && h.sessionInput != nil {
  		return h.renderEmbeddedTerminalContent(width, height)
  	}
@@ -1666,45 +2064,10 @@ index e9e32cf..a4d50fd 100644
  	if len(h.flatItems) == 0 || h.cursor >= len(h.flatItems) {
  		// Show different message when there are no sessions vs just no selection
 diff --git a/internal/ui/keyboard_compat.go b/internal/ui/keyboard_compat.go
-index fcaf01a..8478f96 100644
+index 89e456e..bd1464a 100644
 --- a/internal/ui/keyboard_compat.go
 +++ b/internal/ui/keyboard_compat.go
-@@ -385,9 +385,12 @@ func newCSIuReader(r io.Reader) *csiuReader {
- // Read implements io.Reader. It reads from the underlying source, translates
- // CSI u sequences, and returns the result.
- func (c *csiuReader) Read(p []byte) (int, error) {
-+	if len(p) == 0 {
-+		return 0, nil
-+	}
- 	// Drain any previously translated bytes first.
- 	if len(c.outBuf) > 0 {
--		n := copy(p, c.outBuf)
-+		n := copy(p, c.outBuf[:inputChunkSize(c.outBuf, len(p))])
- 		c.outBuf = c.outBuf[n:]
- 		return n, nil
- 	}
-@@ -398,11 +401,18 @@ func (c *csiuReader) Read(p []byte) (int, error) {
- 		}
- 
- 		// Read new bytes from the source into the internal buffer.
--		tmp := make([]byte, len(p))
-+		// Leave room for a control frame held from the preceding read. The
-+		// cancellable file reader waits for fd readiness before calling Read,
-+		// so ordinary mouse frames must not leave output waiting in outBuf.
-+		readSize := len(p)
-+		if readSize > 64 {
-+			readSize -= 64
-+		}
-+		tmp := make([]byte, readSize)
- 		n, err := c.src.Read(tmp)
- 		processed := c.consume(tmp[:n], err == io.EOF)
- 		if len(processed) > 0 {
--			copied := copy(p, processed)
-+			copied := copy(p, processed[:inputChunkSize(processed, len(p))])
- 			if copied < len(processed) {
- 				c.outBuf = append(c.outBuf, processed[copied:]...)
- 			}
-@@ -416,6 +426,23 @@ func (c *csiuReader) Read(p []byte) (int, error) {
+@@ -462,6 +462,29 @@ func (c *csiuReader) Read(p []byte) (int, error) {
  			c.err = err
  			return 0, err
  		}
@@ -1713,7 +2076,11 @@ index fcaf01a..8478f96 100644
 +		partialControl := bytes.HasPrefix(c.inBuf, []byte("\x1b[")) || bytes.HasPrefix(c.inBuf, []byte("\x1bO")) || c.replyFilter.PendingControlSequence()
 +		if partialControl && c.pollFn != nil && !c.pollFn(100*time.Millisecond) {
 +			c.inBuf = c.inBuf[:0]
-+			c.replyFilter = termreply.Filter{}
++			c.replyFilter = termreply.Filter{ForwardColorReplies: c.replyFilter.ForwardColorReplies, KeysOnIdle: c.replyFilter.KeysOnIdle}
++			c.heldSince = time.Time{}
++			if c.yieldEmpty {
++				return 0, nil // never block in the source read (#2692)
++			}
 +			continue
 +		}
 +		// The reply filter may hold ESC before the CSI translator sees it.
@@ -1722,60 +2089,25 @@ index fcaf01a..8478f96 100644
 +		if len(c.inBuf) == 0 && c.replyFilter.PendingEscape() && c.pollFn != nil {
 +			if !c.pollFn(50 * time.Millisecond) {
 +				processed := c.consume(nil, true)
-+				return copy(p, processed), nil
++				copied := copy(p, processed[:inputTokenPrefix(processed, len(p))])
++				c.outBuf = append(c.outBuf, processed[copied:]...)
++				return copied, nil
 +			}
 +		}
  
  		// Flush lone ESC after 50ms poll timeout (ncurses ESCDELAY convention).
  		if len(c.inBuf) == 1 && c.inBuf[0] == 0x1b && c.pollFn != nil {
-@@ -429,6 +456,46 @@ func (c *csiuReader) Read(p []byte) (int, error) {
+@@ -533,6 +556,9 @@ func escapeTokenLen(b []byte) int {
  	}
- }
- 
-+// Keep terminal input frames together at the Reader boundary. Translating a
-+// sequence buffered from the previous read can produce more bytes than p holds;
-+// cutting that output inside a mouse report lets its final M become a shortcut.
-+func inputChunkSize(data []byte, limit int) int {
-+	boundary := 0
-+	for i := 0; i < len(data); {
-+		end := i + 1
-+		if data[i] == 0x1b && i+1 < len(data) {
-+			switch data[i+1] {
-+			case '[':
-+				end = i + 2
-+				for end < len(data) && (data[end] < 0x40 || data[end] > 0x7e) {
-+					end++
-+				}
-+				if end < len(data) {
-+					end++
-+					if end == i+3 && data[i+2] == 'M' {
-+						end = min(i+6, len(data))
-+					}
-+				}
-+			case 'O':
-+				end = min(i+3, len(data))
-+			default:
-+				end = i + 2
-+			}
+ 	switch b[1] {
+ 	case '[':
++		if len(b) > 2 && b[2] == 'M' {
++			return min(6, len(b)) // X10 mouse: ESC [ M and three coordinate bytes
 +		}
-+		if end > limit {
-+			break
-+		}
-+		boundary = end
-+		i = end
-+	}
-+	if boundary == 0 {
-+		// A caller with a buffer smaller than one frame still gets the normal
-+		// io.Reader byte-stream behavior. Bubble Tea's input buffer holds frames.
-+		return min(limit, len(data))
-+	}
-+	return boundary
-+}
-+
- // consume applies dashboard-only terminal-reply filtering and extended-key
- // translation to bytes that have already been read. SessionInputRouter uses
- // this seam so it can choose between compatibility translation and exact PTY
-@@ -523,6 +590,17 @@ func (c *csiuReader) translate(final bool) []byte {
+ 		j := 2
+ 		for j < len(b) && (b[j] < 0x40 || b[j] > 0x7E) {
+ 			j++
+@@ -678,6 +704,17 @@ func (c *csiuReader) translate(final bool) []byte {
  			i++
  			continue
  		}
@@ -1793,12 +2125,43 @@ index fcaf01a..8478f96 100644
  
  		// We have ESC '['. Scan forward for the CSI final byte.
  		// CSI final bytes are in the range 0x40-0x7E (@ through ~).
+diff --git a/internal/ui/onboarding_round3_test.go b/internal/ui/onboarding_round3_test.go
+index effc4fb..0294f7c 100644
+--- a/internal/ui/onboarding_round3_test.go
++++ b/internal/ui/onboarding_round3_test.go
+@@ -5,7 +5,6 @@ package ui
+ import (
+ 	"strings"
+ 	"testing"
+-	"time"
+ 
+ 	tea "github.com/charmbracelet/bubbletea"
+ 
+@@ -172,18 +171,3 @@ func TestOnboardingRound3_Step1ShortensNameNotKeys(t *testing.T) {
+ 		t.Fatalf("80-col step 2, long name: %q", line)
+ 	}
+ }
+-
+-// An internal performance warning does not reach a new user while the hint
+-// bar is up; it shows as before once the tour is over.
+-func TestOnboardingRound3_HealthWarningHiddenDuringTour(t *testing.T) {
+-	h := hintsHome(t, 120, 40)
+-	h.startOnboardingHints("my-app")
+-	h.healthWarningText, h.healthWarningAt = "Health: tmux calls exceed twice the session count", time.Now()
+-	if w := h.renderHealthWarning(); w != "" {
+-		t.Fatalf("health warning shown during the tour: %q", stripAnsi(w))
+-	}
+-	h.hideOnboardingHints()
+-	if w := h.renderHealthWarning(); !strings.Contains(stripAnsi(w), "tmux calls exceed") {
+-		t.Fatalf("health warning missing after the tour: %q", stripAnsi(w))
+-	}
+-}
 diff --git a/internal/ui/recent_view.go b/internal/ui/recent_view.go
 new file mode 100644
-index 0000000..c075709
+index 0000000..2bb9c35
 --- /dev/null
 +++ b/internal/ui/recent_view.go
-@@ -0,0 +1,621 @@
+@@ -0,0 +1,666 @@
 +package ui
 +
 +import (
@@ -2240,11 +2603,19 @@ index 0000000..c075709
 +// user typed in Agent Deck locks the row and is never replaced.
 +const nativeTitleSyncInterval = 5 * time.Second
 +
++// A stopped or errored chat whose conversation file is gone (Claude deletes
++// old ones) is looked for again this often rather than every round: finding
++// it means searching every project folder, and hundreds of such chats made
++// the search most of the list's work. A chat that starts again is looked up
++// every round as usual.
++const nativeMissingRecheck = 5 * time.Minute
++
 +type nativeTitleCandidate struct {
 +	id      string
 +	title   string
 +	locked  bool
 +	created time.Time
++	atRest  bool
 +	input   session.NativeConversationInput
 +}
 +
@@ -2256,6 +2627,10 @@ index 0000000..c075709
 +	// read lists the chats whose conversation could be read this round;
 +	// for the rest the last known state stands.
 +	read map[string]bool
++	// looked lists the chats looked up this round; missing, those at rest
++	// whose conversation file was not found.
++	looked  map[string]bool
++	missing map[string]bool
 +}
 +
 +func (h *Home) placeholderTitle(title, project, account string) bool {
@@ -2280,12 +2655,18 @@ index 0000000..c075709
 +		if !session.IsClaudeCompatible(inst.Tool) && !session.IsCodexCompatible(inst.Tool) {
 +			continue
 +		}
++		status := inst.GetStatusThreadSafe()
++		atRest := status == session.StatusStopped || status == session.StatusError
++		if missingSince, missing := h.nativeMissing[inst.ID]; atRest && missing && now.Sub(missingSince) < nativeMissingRecheck {
++			continue
++		}
 +		title := inst.GetTitleThreadSafe()
 +		candidates = append(candidates, nativeTitleCandidate{
 +			id:      inst.ID,
 +			title:   title,
 +			locked:  inst.TitleLocked && !h.placeholderTitle(title, inst.ProjectPath, inst.GetAccountThreadSafe()),
 +			created: inst.CreatedAt,
++			atRest:  atRest,
 +			input:   session.NativeConversationInputFor(inst),
 +		})
 +	}
@@ -2293,9 +2674,14 @@ index 0000000..c075709
 +	h.nativeTitleSyncRunning = true
 +	h.nativeTitleSyncAt = now
 +	return func() tea.Msg {
-+		msg := nativeTitleSyncMsg{titles: map[string]string{}, empty: map[string]bool{}, limits: map[string]conversationLimit{}, changed: map[string]time.Time{}, read: map[string]bool{}}
++		msg := nativeTitleSyncMsg{titles: map[string]string{}, empty: map[string]bool{}, limits: map[string]conversationLimit{}, changed: map[string]time.Time{}, read: map[string]bool{},
++			looked: make(map[string]bool, len(candidates)), missing: map[string]bool{}}
 +		for _, c := range candidates {
 +			native := session.NativeConversationFor(c.input)
++			msg.looked[c.id] = true
++			if c.atRest && native.Known && native.Empty {
++				msg.missing[c.id] = true
++			}
 +			// Agent Deck briefly clears a running chat's conversation id while
 +			// it re-reads it; that is not news about the conversation.
 +			if native.Known && (c.input.ClaudeSessionID != "" || c.input.CodexSessionID != "") {
@@ -2320,7 +2706,29 @@ index 0000000..c075709
 +
 +func (h *Home) applyNativeTitleSync(msg nativeTitleSyncMsg) {
 +	h.nativeTitleSyncRunning = false
++	// Chats skipped this round keep what was last known of them.
++	for id := range h.emptyConversations {
++		if _, exists := h.instanceByID[id]; exists && !msg.looked[id] {
++			msg.empty[id] = true
++		}
++	}
 +	h.emptyConversations = msg.empty
++	if h.nativeMissing == nil {
++		h.nativeMissing = map[string]time.Time{}
++	}
++	now := time.Now()
++	for id := range msg.looked {
++		if msg.missing[id] {
++			h.nativeMissing[id] = now
++		} else {
++			delete(h.nativeMissing, id)
++		}
++	}
++	for id := range h.nativeMissing {
++		if _, exists := h.instanceByID[id]; !exists {
++			delete(h.nativeMissing, id)
++		}
++	}
 +	for id, limit := range h.conversationLimits {
 +		if _, exists := h.instanceByID[id]; exists && !msg.read[id] {
 +			msg.limits[id] = limit
@@ -2422,10 +2830,10 @@ index 0000000..c075709
 +}
 diff --git a/internal/ui/runtime_health.go b/internal/ui/runtime_health.go
 deleted file mode 100644
-index 46ec5e6..0000000
+index 59a3a1a..0000000
 --- a/internal/ui/runtime_health.go
 +++ /dev/null
-@@ -1,37 +0,0 @@
+@@ -1,42 +0,0 @@
 -package ui
 -
 -import (
@@ -2461,7 +2869,90 @@ index 46ec5e6..0000000
 -	if h.healthWarningText == "" || time.Since(h.healthWarningAt) > 5*time.Second {
 -		return ""
 -	}
+-	// An internal budget warning means nothing to a brand-new user on the
+-	// onboarding tour: hold it back while the hint bar is up (ASK-211).
+-	if h.hintBarVisible() {
+-		return ""
+-	}
 -	return ansi.Truncate(ErrorStyle.Render("⚠ "+h.healthWarningText), h.width, "…")
+-}
+diff --git a/internal/ui/runtime_health_test.go b/internal/ui/runtime_health_test.go
+deleted file mode 100644
+index 915f690..0000000
+--- a/internal/ui/runtime_health_test.go
++++ /dev/null
+@@ -1,72 +0,0 @@
+-package ui
+-
+-import (
+-	"os"
+-	"path/filepath"
+-	"strings"
+-	"testing"
+-	"time"
+-
+-	"github.com/asheshgoplani/agent-deck/internal/health"
+-	"github.com/charmbracelet/x/ansi"
+-)
+-
+-func TestRuntimeHealthWarningGolden(t *testing.T) {
+-	t.Setenv("HOME", t.TempDir())
+-	t.Setenv("AGENTDECK_HOME", t.TempDir())
+-	health.ResetStatusPassBreachState()
+-	pinWelcomeForGolden(t)
+-	h := NewHome()
+-	h.width, h.height = 100, 30
+-	h.initialLoading = false
+-	h.debugMode = false
+-
+-	// A single spike does not show the warning: it needs a sustained breach.
+-	h.queueHealthWarning(905*time.Millisecond, 150, 1)
+-	h.consumeHealthWarning()
+-	if strings.TrimSpace(h.renderHealthWarning()) != "" {
+-		t.Fatal("warning shown after a single spike")
+-	}
+-	h.queueHealthWarning(30*time.Millisecond, 150, 1)
+-	h.consumeHealthWarning()
+-	if strings.TrimSpace(h.renderHealthWarning()) != "" {
+-		t.Fatal("warning shown after recovery from a single spike")
+-	}
+-
+-	// Three consecutive breaches show the warning.
+-	h.queueHealthWarning(300*time.Millisecond, 100, 1)
+-	h.consumeHealthWarning()
+-	h.queueHealthWarning(300*time.Millisecond, 100, 1)
+-	h.consumeHealthWarning()
+-	h.queueHealthWarning(300*time.Millisecond, 100, 1)
+-	h.consumeHealthWarning()
+-	got := ansi.Strip(h.View()) + "\n"
+-	if !strings.Contains(got, "Health: status pass exceeds 250 ms budget") {
+-		t.Fatalf("warning absent from actual frame after three consecutive breaches: %s", got)
+-	}
+-	path := filepath.Join("testdata", "runtime_health_warning.golden")
+-	if os.Getenv("UPDATE_GOLDEN") == "1" {
+-		if err := os.WriteFile(path, []byte(got), 0644); err != nil {
+-			t.Fatal(err)
+-		}
+-	}
+-	want, err := os.ReadFile(path)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	if got != string(want) {
+-		t.Fatalf("footer golden mismatch\nwant %q\ngot  %q", want, got)
+-	}
+-	h.width = 25
+-	if ansi.StringWidth(h.renderHealthWarning()) > h.width {
+-		t.Fatal("warning exceeds narrow footer width")
+-	}
+-	h.width = 100
+-
+-	// Recovery: a single sample back under budget clears it.
+-	h.queueHealthWarning(30*time.Millisecond, 100, 1)
+-	h.consumeHealthWarning()
+-	if strings.TrimSpace(h.renderHealthWarning()) != "" {
+-		t.Fatal("health warning did not clear after recovery")
+-	}
 -}
 diff --git a/internal/ui/workspace_panel.go b/internal/ui/workspace_panel.go
 new file mode 100644

@@ -3,8 +3,37 @@
 #                    and six chat panels, new chats starting in [folder], found in
 #                    the default folder (agd run my-app) or from here.
 #                    Outside the Agent Deck app, the deck opens as a tab there.
+# agd phone          shows the code that connects a phone; agd phone list and
+#                    agd phone remove <name> manage the connected ones, and
+#                    agd phone off closes the deck to phones.
+# Where the keep-awake helper is set up:
+# agd awake          keeps the Mac working while chats run, also with the lid
+#                    closed. This is how it starts out.
+# agd sleep          lets the Mac sleep as usual.
+# agd status         shows which of the two is on.
 deck="$HOME/.config/agent-deck"
-if [[ "${1:-}" != run ]]; then print "Usage: agd run [folder]"; exit 1; fi
+if [[ "${1:-}" == phone && -f "$deck/phone/cli.js" ]]; then exec node "$deck/phone/cli.js" "${@:2}"; fi
+if [[ "${1:-}" == (awake|sleep|status) && -x "$deck/awake/stay-awake" ]]; then
+  if [[ "$1" != status ]]; then
+    node -e 'require(process.argv[1]).write({stayAwake:process.argv[2]==="awake"})' "$deck/settings.js" "$1" || exit 1
+  fi
+  if ! node -e 'process.exit(require(process.argv[1]).read().stayAwake===false?1:0)' "$deck/settings.js"; then
+    print "Sleep: the Mac sleeps when you close the lid."
+    exit
+  fi
+  # The helper follows a switch within a few seconds.
+  for try in {1..16}; do
+    if pmset -g assertions | grep -q "Agent Deck chats are running"; then print "Awake: chats keep working with the lid closed."; exit; fi
+    sleep 0.5
+  done
+  if ! pgrep -qf "$deck/awake/stay-awake"; then print "Awake is on, but its helper is not running."; exit 1; fi
+  print "Awake is on, but paused: $(grep ' Awake: ' "$HOME/Library/Logs/Agent Deck.log" | tail -1 | sed 's/.* Awake: //; s/;.*//')."
+  exit
+fi
+if [[ "${1:-}" != run ]]; then
+  if [[ -x "$deck/awake/stay-awake" ]]; then print "Usage: agd run [folder] | phone | awake | sleep | status"; else print "Usage: agd run [folder] | phone"; fi
+  exit 1
+fi
 pgrep -xq AgentDeck || open -a "Agent Deck"
 reply=$(node "$deck/workspace.js" run "${2:-}" "$(tty)") || exit 1
 if [[ "$reply" != *" here" ]]; then print "Opened in Agent Deck."; exit 0; fi

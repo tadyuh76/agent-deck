@@ -4,7 +4,7 @@
 // chat carries on in another account of the same subscription.
 const fs=require('fs'),os=require('os'),path=require('path'),cp=require('child_process');
 const paths=require('./paths');
-const home=os.homedir();
+const home=os.homedir(),user=os.userInfo().username;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function readJson(file){try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch{return null;}}
@@ -27,8 +27,10 @@ function share(inside,shared){
 }
 function sameFolder(a,b){try{return fs.realpathSync(a)===fs.realpathSync(b);}catch{return false;}}
 // Runs a program in this terminal, for signing in; done when it ends.
+// The Mac user's name goes along: Claude Code saves a sign-in under it, and
+// the deck looks for it there.
 function interactive(bin,args,extra){return new Promise(resolve=>{
-  const child=cp.spawn(bin,args,{stdio:'inherit',env:{HOME:home,PATH:paths.binPath,TERM:process.env.TERM||'xterm-256color',LANG:'en_US.UTF-8',...extra}});
+  const child=cp.spawn(bin,args,{stdio:'inherit',env:{HOME:home,USER:user,LOGNAME:user,PATH:paths.binPath,TERM:process.env.TERM||'xterm-256color',LANG:'en_US.UTF-8',...extra}});
   child.on('exit',resolve);child.on('error',()=>resolve(null));
 });}
 // Where a Claude sign-in page opens, so the browser's current claude.ai login
@@ -95,25 +97,27 @@ function withKey(details){
   };
 }
 
-// Google Antigravity's agy, with a pool of Google accounts kept by the
-// Antigravity account switcher (github.com/muriel-gasparini/antigravity-account-switcher).
-// One deck account stands for the whole pool: with auto-continue on, its chats
-// run through the switcher (agy-chat), and a request that finds one account
-// used up moves to the next by itself, without restarting anything.
+// Google Antigravity's agy, through the Antigravity account switcher
+// (github.com/muriel-gasparini/antigravity-account-switcher). Each deck account
+// is a folder of one or more Google sign-ins (the switcher's accounts.db): its
+// chats run through the switcher (agy-chat), and when one Google account of the
+// folder runs out, the request in flight moves to the next by itself. The first
+// account keeps the switcher's own folder; others have folders of their own.
 const switcher={
   bin:home+'/.local/bin/antigravity-account-switcher',
   source:home+'/.local/share/antigravity-account-switcher',
   config:home+'/.config/antigravity-account-switcher',
 };
-// The pool's Google accounts, as the switcher lists them.
-async function poolAccounts(){
-  const out=await run(switcher.bin,['list-accounts'],{},20000);
-  return (out||'').split('\n').filter(line=>/^\S+\s+[^\s@]+@\S+/.test(line)).length;
+const agyFolder=account=>({ANTIGRAVITY_DB_PATH:account.home+'/accounts.db'});
+// The Google accounts signed in to the deck account, as the switcher lists them.
+async function googleAccounts(account){
+  const out=await run(switcher.bin,['list-accounts'],agyFolder(account),20000);
+  return (out||'').split('\n').map(line=>line.match(/^\S+\s+([^\s@]+@\S+)/)?.[1]).filter(Boolean);
 }
-// The room left in the 5-hour and weekly windows of the account the pool uses
+// The room left in the 5-hour and weekly windows of the Google account in use
 // now, for the scarcer of agy's two model families, as agy reports it.
-async function agyLimits(){
-  const out=await run(switcher.bin,['wrap','--',located(list.antigravity),'-p','/quota'],{},60000);
+async function agyLimits(account){
+  const out=await run(switcher.bin,['wrap','--',located(list.antigravity),'-p','/quota'],agyFolder(account),60000);
   const windows=new Map();
   for(const line of (out||'').split('\n')){
     const [,limit,left,reset]=line.split('\t');
@@ -122,7 +126,7 @@ async function agyLimits(){
     if(window&&Number.isFinite(used)&&!(windows.get(window)?.used_pct>=used))windows.set(window,{window,used_pct:used,resets_at:reset});
   }
   if(!windows.size)throw new Error('Usage unavailable');
-  const count=await poolAccounts();
+  const count=(await googleAccounts(account)).length;
   return {windows:[...windows.values()],plan:count===1?'1 Google account':count+' Google accounts',updated_at:new Date().toISOString()};
 }
 // Installs the switcher from its source, with the sign-in details agy itself uses.
@@ -157,11 +161,13 @@ const list={
   codex:{
     name:'Codex',company:'OpenAI',plans:'ChatGPT Plus, Pro, Business, Enterprise',
     tool:'codex',bin:'codex',install:'brew install --cask codex',namesChats:true,continues:'codex',
-    // Codex's own limit banner ("■ You've hit your usage limit…"), not a chat that mentions it.
-    limitText:/^\s*■\s*You['’]ve hit your usage limit/im,
+    // Codex's own limit banner ("■ Your workspace is out of credits…"), not a chat that mentions it.
+    limitText:/^\s*■\s*(You['’]ve hit your usage limit|Your workspace is out of credits|You hit your spend cap)/im,
     signInNote:'A browser window opens.',
     email:async account=>{try{return await require('./codex-app').email(account.home);}catch{return '';}},
     signedIn:async account=>Boolean(account.email)&&await list.codex.email(account)===account.email,
+    // The ChatGPT workspace the sign-in is for: one email can be in several, each with its own limits.
+    workspace:account=>{try{const token=JSON.parse(fs.readFileSync(account.home+'/auth.json','utf8')).tokens.id_token.split('.')[1];return JSON.parse(Buffer.from(token,'base64url').toString())['https://api.openai.com/auth']?.chatgpt_account_id||'';}catch{return '';}},
     signIn:account=>interactive(paths.codex,['login'],{CODEX_HOME:account.home}),
     prepare:folder,
     profile:account=>'    [profiles.'+account.slot+'.codex]\n      config_dir = '+toml(account.home),
@@ -269,10 +275,11 @@ const list={
     name:'Antigravity',company:'Google',plans:'Google AI Pro, Ultra, or free',plan:'',pool:true,
     tool:'agy',bin:'agy',install:'curl -fsSL https://antigravity.google/cli/install.sh | bash',namesChats:false,
     signInNote:'A browser window opens.',
-    signedIn:async()=>(await poolAccounts())>0,
-    signIn:()=>interactive(switcher.bin,['add-account']),
+    email:async account=>(await googleAccounts(account))[0]||'',
+    signedIn:async account=>(await googleAccounts(account)).length>0,
+    signIn:account=>interactive(switcher.bin,['add-account'],agyFolder(account)),
     prepare:account=>{folder(account);installSwitcher();},
-    profile:account=>envProfile(account,{}),
+    profile:account=>envProfile(account,agyFolder(account)),
     limits:agyLimits,
   },
   amp:withKey({
@@ -285,12 +292,14 @@ const list={
 module.exports={
   list,
   of:account=>list[account.provider],
-  // Where a pool's sign-ins live (the switcher's folder).
+  // The folder of the first account of a pool (the switcher's own).
   poolHome:()=>switcher.config,
   installed:account=>Boolean(located(list[account.provider])),
   signedIn:account=>list[account.provider].signedIn(account),
   // The email the account's tool is signed in with, where the tool tells it.
   email:async account=>list[account.provider].email?.(account)||'',
+  // Where one email holds several separate subscriptions (ChatGPT workspaces), which one.
+  workspace:account=>list[account.provider].workspace?.(account)||'',
   signIn:account=>list[account.provider].signIn(account),
   saveKey:(account,key)=>list[account.provider].saveKey(account,key),
   prepare:account=>list[account.provider].prepare(account),

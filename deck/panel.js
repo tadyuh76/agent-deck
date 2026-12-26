@@ -18,8 +18,11 @@ let accountOffset=0,picked=-1,shown=1,menuScreen=false;
 function enterMenu(){if(menuScreen)return;process.stdout.write('\x1b[?1049l\x1b[2J\x1b[3J\x1b[H\x1b[?1049h');menuScreen=true;}
 function leaveMenu(){if(!menuScreen)return;process.stdout.write('\x1b[?1049l\x1b[2J\x1b[3J\x1b[H');menuScreen=false;}
 process.on('exit',()=>{if(menuScreen)process.stdout.write('\x1b[?1049l\x1b[?25h');});
-const accountKey=i=>i===9?0:i+1;
-const accountIndex=text=>text==='0'?9:Number(text)-1;
+// Accounts take 1–9 and 0, then the letters the menus do not use for their own keys (a f r s t u).
+const letterKeys='bcdeghijklmnopqvwxyz';
+const accountKey=i=>i<9?String(i+1):i===9?'0':letterKeys[i-10]||' ';
+const accountIndex=text=>typeof text!=='string'||text.length!==1?-1:/[1-9]/.test(text)?Number(text)-1:text==='0'?9:letterKeys.includes(text)?10+letterKeys.indexOf(text):-1;
+const accountKeys=count=>count<=1?'1':count<=9?'1–'+count:count===10?'1–9, 0':'1–9, 0, b'+(count>11?'–'+accountKey(Math.min(count,10+letterKeys.length)-1):'');
 let job=null,editing=false,input='',cursor=0,notice='',lastTitle,matches=[],selected=0,continuation=null,continueRequested=false,pendingOpen=null,prefix=false,recorded={};
 // Adding an account: its subscription, its name, then signing in (or its key).
 // A key is also asked for here when a signed-out account that uses one is chosen.
@@ -54,21 +57,21 @@ function render(){if(job)return;enterMenu();panelState(adding?'adding':editing?'
   }else if(adding){
     const provider=providers.list[adding.step==='name'?adding.id:adding.account.provider],shown=adding.step==='name'?adding.input:'•'.repeat(Array.from(adding.input).length);
     lines=adding.step==='name'
-      ?['','  New '+provider.name+' account','',dim('  Name'),'  '+shown.slice(-(width-6)),'',dim('  Enter '+(provider.key?'Next':'Sign in')+'   Esc Back')]
+      ?['','  New '+provider.name+' account','',dim('  Name'),'  '+shown.slice(-(width-6)),'',...(provider.pool?[dim('  Existing name (or none): adds a Google account')]:[]),dim('  Enter '+(provider.key?'Next':'Sign in')+'   Esc Back')]
       :['','  '+adding.account.title+' key','',dim('  '+crop(provider.key.url)),'  '+shown.slice(-(width-6)),'',dim('  Paste it, then Enter   Esc Back')];
     typing={row:5,column:3+Math.min(Array.from(shown).length,width-6)};
   }else if(continuation){
     const choices=continuationChoices(continuation),recommended=choices.find(c=>c.recommended),current=accounts.find(a=>a.slot===continuation.account);
     lines=['',continuation.limited?'  \x1b[38;2;234;181;80m'+(current?.name||continuation.account)+' reached its limit\x1b[0m':'  Continue this chat','',dim('  '+crop(continuation.title)),continuation.limited?dim('  Pick up where it stopped on another account.'):dim('  Current: '+(current?.name||continuation.account)),''];
     for(const c of choices){const a=c.account,n=accountKey(accounts.indexOf(a)),details=usage.display(c.value,width-6,settings.read().resetTimes);lines.push('  \x1b[38;2;'+a.color+'m'+n+'  '+a.title+'\x1b[0m'+dim(c===recommended?' · Most room':c.blocked?' · Limit reached':''));lines.push(...(a.email?['     '+dim(crop(a.email))]:[]),'     '+details.limits);}
-    lines.push('',recommended?'  \x1b[1mEnter\x1b[0m Continue on '+recommended.account.name:choices.every(c=>c.blocked)?'  All accounts have reached a limit.':'  Choose an account to check availability','  Number Continue   u Refresh   r Open chat   Esc Back','  '+switches());
+    lines.push('',recommended?'  \x1b[1mEnter\x1b[0m Continue on '+recommended.account.name:choices.every(c=>c.blocked)?'  All accounts have reached a limit.':'  Choose an account to check availability','  '+accountKeys(accounts.length)+' Continue   u Refresh   r Open chat   Esc Back','  '+switches());
   }else if(editing){
     const start=Math.max(0,cursor-Math.max(1,width-7)),visible=(start?'…':'')+input.slice(start,start+width-5-(start?1:0));
     lines=['','  Choose folder','','  '+visible,'',dim(matches.length?'  Tab / ↑↓ Select   Enter Choose   Esc Back':'  Tab Folders   Enter Save   Esc Cancel')];
     if(matches.length){const limit=Math.max(1,Math.min(8,(process.stdout.rows||24)-10)),offset=Math.max(0,Math.min(selected-Math.floor(limit/2),matches.length-limit));lines.push('');for(let i=offset;i<Math.min(matches.length,offset+limit);i++)lines.push(i===selected?'  \x1b[38;2;39;199;168m› '+crop(matches[i].name)+'\x1b[0m':'    '+crop(matches[i].name));if(matches.length>limit)lines.push('',dim('  '+(selected+1)+' / '+matches.length));}
   }else{
-    const opening='  '+(accounts.length>=10?'1–9, 0':accounts.length===1?'1':'1–'+accounts.length)+' Open   ↑↓ Select',returning=s.lastId?'  r Return   s Continue chat':'';
-    const controls=(width>=57?[opening+'   f Folder   u Refresh',returning,'  '+switches()]:[opening,'  f Folder   u Refresh',returning,'  '+switches()]).filter(Boolean);
+    const opening='  '+accountKeys(accounts.length)+' Open   ↑↓ Select',returning=s.lastId?'  r Return   s Continue chat':'';
+    const controls=(width>=57?[opening+'   f Folder   u Refresh',returning,'  '+switches()]:[opening,'  f Folder   u Refresh',returning,'  '+switches()]).filter(line=>line.trim());
     const footer=['',dim('  Folder'),'  '+crop(folders.display(s.path)),'',...controls];
     // Each account takes three lines (name, email, limits), or two without the email when that fits them all;
     // one more line offers to add an account.
@@ -78,7 +81,7 @@ function render(){if(job)return;enterMenu();panelState(adding?'adding':editing?'
     lines=['','  Choose an account'+(visible<accounts.length?dim('   '+(accountOffset+1)+'–'+Math.min(accounts.length,accountOffset+visible)+' / '+accounts.length):''),''];
     for(const [i,a] of accounts.entries()){
       if(i<accountOffset||i>=accountOffset+visible)continue;
-      const details=usage.display(snapshot.accounts[a.slot],width-6,resetTimes),name=(i<10?accountKey(i):' ')+'  '+a.title;
+      const details=usage.display(snapshot.accounts[a.slot],width-6,resetTimes),name=accountKey(i)+'  '+a.title;
       const plan=details.plan?' · '+details.plan:'',room=Math.max(0,width-4-name.length);
       lines.push((i===picked?' \x1b[38;2;39;199;168m›':'  ')+'\x1b[38;2;'+a.color+'m'+name+'\x1b[0m'+dim(plan.length>room?plan.slice(0,Math.max(0,room-1))+'…':plan));
       if(perAccount===3&&a.email)lines.push('     '+dim(a.email));
@@ -222,14 +225,16 @@ function backAdding(){
   notice='';render();
 }
 function chooseSubscription(id){
-  // Antigravity is one pool of Google accounts: adding one is signing it in.
-  const pool=setup.pooled(id);
-  if(pool){adding=null;void perform(async current=>{waiting('Opening sign-in…');await signInHere(pool,current);usage.refresh(true);},'Could not sign in. Try again.');return;}
-  if(providers.list[id].pool){adding=null;addNew(id,'');return;}
+  // The first Antigravity account needs no name.
+  if(providers.list[id].pool&&!accounts.some(a=>a.provider===id)){adding=null;addNew(id,'');return;}
   adding={step:'name',id,input:''};notice='';render();
 }
 function submitName(){
-  const {id,input:name}=adding,problem=setup.nameProblem(id,name);
+  const {id,input:name}=adding;
+  // An Antigravity account takes more Google accounts: signing one in adds it.
+  const pool=setup.pooled(id,name);
+  if(pool){adding=null;void perform(async current=>{waiting('Opening sign-in…');await signInHere(pool,current);usage.refresh(true);},'Could not sign in. Try again.');return;}
+  const problem=setup.nameProblem(id,name);
   if(problem){notice=problem;render();return;}
   addNew(id,name);
 }
@@ -256,7 +261,7 @@ function submitKey(){
 async function keepDraft(draft){
   waiting('Adding '+draft.title+'…');
   let saved;
-  try{saved=await setup.keep(draft);}catch(error){setup.discard(draft);adding=providers.list[draft.provider].pool?null:{step:'name',id:draft.provider,input:draft.name};throw new Notice(error.message);}
+  try{saved=await setup.keep(draft);}catch(error){setup.discard(draft);adding=draft.name?{step:'name',id:draft.provider,input:draft.name}:null;throw new Notice(error.message);}
   adding=null;registry.refresh();usage.refresh(true);
   picked=accounts.findIndex(a=>a.slot===saved.slot);notice='Added '+saved.title+(saved.email?' · '+saved.email:'');
 }
@@ -314,7 +319,7 @@ process.stdin.on('keypress',(text,key)=>{
     if(text==='u'){usage.refresh(true);notice='Refreshing limits…';render();return;}
     if(text==='a'){toggle('autoContinue');return;}
     if(text==='t'){toggle('resetTimes');return;}
-    const choices=continuationChoices(continuation),choice=key.name==='return'?choices.find(c=>c.recommended):choices.find(c=>accounts.indexOf(c.account)===accountIndex(text));
+    const n=key.ctrl||key.meta?-1:accountIndex(text),choices=continuationChoices(continuation),choice=key.name==='return'?choices.find(c=>c.recommended):n>=0&&choices.find(c=>accounts.indexOf(c.account)===n);
     if(choice)void perform(current=>continueOn(choice,current));return;
   }
   if(editing){
@@ -345,7 +350,8 @@ process.stdin.on('keypress',(text,key)=>{
   if(key.name==='return'&&picked===accounts.length){startAdding();return;}
   if(text==='+'){startAdding();return;}
   if(key.name==='return'&&picked>=0&&picked<accounts.length){void perform(current=>open(picked,current));return;}
-  if(/^\d$/.test(text||'')&&accountIndex(text)>=0&&accountIndex(text)<accounts.length){void perform(current=>open(accountIndex(text),current));return;}
+  const chosen=key.ctrl||key.meta?-1:accountIndex(text);
+  if(chosen>=0&&chosen<accounts.length){void perform(current=>open(chosen,current));return;}
   if(text==='u'){usage.refresh(true);notice='Refreshing limits…';render();return;}
   if(text==='a'){toggle('autoContinue');return;}
   if(text==='t'){toggle('resetTimes');return;}

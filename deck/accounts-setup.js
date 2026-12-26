@@ -42,17 +42,16 @@ async function askName(email,fallback){
   const suggested=(local?local.replace(/\b\w/g,c=>c.toUpperCase()):fallback).slice(0,12).trim();
   return ((await ask('  Short name for it ['+suggested+']: '))||suggested).slice(0,12);
 }
-// Adds an account of `id` to `list`, unless it is there already.
+// Adds an account of `id` to `list`.
 function addAccount(list,id,email,name,folder){
   const provider=providers.list[id];
-  if(email&&list.some(a=>a.provider===id&&a.email===email))return null;
-  const base=name.replace(/[^A-Za-z0-9]/g,'')||'Account',start=id==='claude'?base:provider.name.replace(/[^A-Za-z0-9]/g,'')+(provider.pool?'':'-'+base);
+  const base=name.replace(/[^A-Za-z0-9]/g,'')||'Account',start=id==='claude'?base:provider.name.replace(/[^A-Za-z0-9]/g,'')+(provider.pool&&!name?'':'-'+base);
   let slot=start;for(let n=2;list.some(a=>a.slot===slot);n++)slot=start+n;
   const account={name,provider:id,slot,email,color:colors[list.length%colors.length],home:folder||home+'/.'+id+'-'+slot.toLowerCase().replace(/^[^-]*-/,'')};
   list.push(account);return account;
 }
-// Antigravity keeps one pool of Google accounts, which the deck uses as one
-// account; each Google account joins the pool by signing in.
+// An Antigravity account is a pool of Google accounts; each Google account
+// joins it by signing in. The first one has no name of its own.
 async function askPool(list,id){
   const provider=providers.list[id];
   const account=list.find(a=>a.provider===id)||addAccount(list,id,'','',providers.poolHome(id));
@@ -76,11 +75,11 @@ async function askAccounts(list,id,one=false){
       if(!email){if(first||one)say('  Skipped.\n');return;}
       if(!/^[^@\s]+@[^@\s]+$/.test(email)){say('  That is not an email address.\n');continue;}
     }
+    if(list.some(a=>a.provider===id&&a.email===email)){say('  Already added.\n');continue;}
     const name=await askName(email,'Main');
     // The first Claude account keeps Claude Code's usual folder.
     const account=addAccount(list,id,email,name,id==='claude'&&!list.some(a=>a.provider==='claude')?home+'/.claude':'');
-    if(!account){say('  Already added.\n');}
-    else if(provider.key){
+    if(provider.key){
       say('  Get a key at '+provider.key.url+'\n');
       const key=await askSecret('  Paste its key (hidden): ');
       if(key)providers.saveKey(account,key);else say('  No key yet; add it later with --sign-in.\n');
@@ -117,10 +116,11 @@ async function add(){
   const ids=menu();
   let id;
   for(;;){id=ids[Number(await ask('  Number: '))-1];if(id)break;say('    Type a number from the list.\n');}
-  const provider=providers.list[id],pool=pooled(id);
-  let name='';
-  while(!provider.pool){
-    name=await ask('  Name for it, e.g. Work: ');
+  const provider=providers.list[id];
+  let name='',pool=null;
+  for(;;){
+    name=await ask('  Name for it, e.g. Work'+(provider.pool&&current().some(a=>a.provider===id)?' (an existing name, or Enter for the first, adds a Google account to it)':'')+': ');
+    pool=pooled(id,name);if(pool)break;
     const problem=nameProblem(id,name);if(!problem)break;
     say('    '+problem+'\n');
   }
@@ -137,7 +137,7 @@ async function add(){
     closeTerminal();
     await providers.signIn(account);
   }
-  if(pool){say(await providers.signedIn(pool)?'  Added a Google account to '+provider.name+'.\n':'  Not added.\n');closeTerminal();return;}
+  if(pool){say(await providers.signedIn(pool)?'  Added a Google account to '+pool.title+'.\n':'  Not added.\n');closeTerminal();return;}
   try{const saved=await keep(account);say('  Added '+saved.title+(saved.email?'  '+saved.email:'')+'\n');}
   catch(error){discard(account);throw error;}
   finally{closeTerminal();}
@@ -146,10 +146,12 @@ async function add(){
 // Adding one account, the same from the setup and from a panel: a folder of
 // its own to sign in to (draft), then kept with the email it signed in with
 // and set up for chats (keep), or dropped when it was not signed in (discard).
-// A pool (Antigravity) that exists already takes more sign-ins instead.
-function pooled(id){
+// A pool (Antigravity) given the name of one that exists (none for the first)
+// takes another sign-in instead.
+function pooled(id,name){
   if(!providers.list[id].pool)return null;
-  return current().find(a=>a.provider===id)||null;
+  const text=name.trim().toLowerCase();
+  return current().filter(a=>a.provider===id).find(a=>a.name.toLowerCase()===text)||null;
 }
 // Why a name will not do for a new account of subscription `id`, if it will not.
 function nameProblem(id,name){
@@ -162,7 +164,7 @@ function nameProblem(id,name){
 }
 function draft(id,name){
   const list=readList().map(a=>({...a,home:local(a.home)})),provider=providers.list[id];
-  const account=addAccount(list,id,'',name.trim(),provider.pool?providers.poolHome(id):'');
+  const account=addAccount(list,id,'',name.trim(),provider.pool&&!name.trim()?providers.poolHome(id):'');
   const fresh=!fs.existsSync(account.home);
   providers.prepare(account);
   return {...account,title:[provider.name,account.name].filter(Boolean).join(' '),fresh};
@@ -171,7 +173,8 @@ async function keep(draft){
   const provider=providers.list[draft.provider],email=await providers.email(draft);
   if(!await providers.signedIn({...draft,email}))throw new Error('Not signed in.');
   const list=readList().map(a=>({...a,home:local(a.home)}));
-  const same=email&&list.find(a=>a.provider===draft.provider&&a.email===email);
+  const workspace=providers.workspace(draft);
+  const same=email&&list.find(a=>a.provider===draft.provider&&a.email===email&&providers.workspace(a)===workspace);
   if(same)throw new Error('Already added as '+[provider.name,same.name].filter(Boolean).join(' ')+'.');
   const account=addAccount(list,draft.provider,email,draft.name,draft.home);
   writeList(list);

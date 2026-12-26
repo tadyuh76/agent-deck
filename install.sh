@@ -71,8 +71,13 @@ if [[ "${1:-}" == --uninstall ]]; then
   pkill -x AgentDeck 2>/dev/null || true
   tmux -L agent-deck-managed kill-server 2>/dev/null || true
   launchctl bootout "gui/$(id -u)/local.agent-deck.rebuild" 2>/dev/null || true
+  if [[ -f "$HOME/Library/LaunchAgents/local.agent-deck.phone.plist" ]]; then node "$deck/phone/cli.js" off >/dev/null 2>&1 || true; fi
+  # Codex goes back to keeping each account's locks in its own folder.
+  for link in "$HOME"/.codex*/thread-writer-locks(N@); do
+    if [[ "$(readlink "$link")" == "$deck/codex-locks" ]]; then rm "$link"; fi
+  done
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "/Applications/Agent Deck.app" 2>/dev/null || true
-  rm -rf "/Applications/Agent Deck.app" "$deck" "$HOME/.local/share/agent-deck" "$HOME/Library/Application Support/AgentDeck" \
+  rm -rf "/Applications/Agent Deck.app" "$deck" "$HOME/.local/share/agent-deck" "$HOME/.local/share/agent-deck-phone" "$HOME/Library/Application Support/AgentDeck" \
     "$HOME/Library/LaunchAgents/local.agent-deck.rebuild.plist" "$bin/agent-deck" "$bin/agent-deck-run" "$bin/agd"
   defaults delete local.agentdeck.app 2>/dev/null || true
   print "Removed. Your accounts and conversations are still there."
@@ -155,6 +160,10 @@ if [[ ! -f "$deck/.installed-by-kit" ]]; then
 fi
 cp "$kit"/deck/*.js "$kit/deck/iterm.py" "$kit/deck/iterm-profile.json" "$kit/deck/rebuild-agent-deck" "$kit/deck/agy-chat" "$kit/deck/agd" "$kit/deck/sign-in-page" "$kit/deck/agent-deck.patch" "$kit/deck/agent-deck.base" "$deck/"
 rm -rf "$deck/app"; cp -R "$kit/app" "$deck/app"
+# The phone app; its packages come with the first `agd phone`.
+mkdir -p "$deck/phone"
+find "$deck/phone" -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +
+cp -R "$kit/deck/phone/." "$deck/phone/"
 chmod +x "$deck"/{workspace,panel,panel-labels,limit-router,models,accounts-setup}.js "$deck/iterm.py" "$deck/rebuild-agent-deck" "$deck/agy-chat" "$deck/agd" "$deck/sign-in-page"
 # agd run [folder] makes a terminal tab of the app a deck.
 ln -sf "$deck/agd" "$bin/agd"
@@ -285,6 +294,12 @@ cat > "$plist" <<PLIST
 PLIST
 launchctl bootout "gui/$(id -u)/local.agent-deck.rebuild" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$plist"
+
+# A phone connected before carries on with the new version.
+if [[ -f "$HOME/Library/LaunchAgents/local.agent-deck.phone.plist" ]]; then
+  step "Phone app"
+  node "$deck/phone/cli.js" start || print "  The phone app did not start; agd phone tries again."
+fi
 
 if ! node "$deck/accounts-setup.js" --check; then
   print "\nSign in to the accounts above, then open Agent Deck from Applications:"

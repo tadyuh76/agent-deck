@@ -58,7 +58,7 @@ It installs anything missing along the way: Homebrew, Node, tmux, Go, git, iTerm
 
 - **GLM, Kimi, MiniMax, Qwen and Synthetic run inside Claude Code**, pointed at the plan's own server. Their chats work like Claude chats: named on their own, listed, and moved between accounts.
 - **A chat only moves to another account of the same subscription**, and carries on there with its full history.
-- **Antigravity keeps a pool of Google accounts** through the [Antigravity account switcher](https://github.com/muriel-gasparini/antigravity-account-switcher). Sign in as many as you like; when one runs out, the request in flight moves to the next, without restarting the chat.
+- **Each Antigravity account is a pool of Google accounts** through the [Antigravity account switcher](https://github.com/muriel-gasparini/antigravity-account-switcher). Sign in as many as you like; when one runs out, the request in flight moves to the next, without restarting the chat. Add another Antigravity account to keep a Google account apart, such as one on Ultra.
 - **Keys stay on your Mac**, each in its account's own folder.
 - **Use accounts you are entitled to.** Some plans forbid sharing an account or scripted use.
 
@@ -70,6 +70,7 @@ It installs anything missing along the way: Homebrew, Node, tmux, Go, git, iTerm
 - **Several accounts on several subscriptions.** Each account's usage shows as bars where its subscription reports it.
 - **Auto-continue.** When a chat reaches an account's limit, it carries on by itself in the account of the same subscription with the most room left. Switch it off to choose the account yourself: press `a` in an empty panel, `Ctrl+B` then `a` in a chat, or right-click the Dock icon.
 - **Your model and effort.** New Claude and Codex chats start with the model and effort you chose. Any chat can still switch with `/model`.
+- **Your chats on your phone.** Read, answer and start chats from your phone, wherever it is. See [On your phone](#on-your-phone).
 - **Nothing stops when you close it.** Closing a deck window or quitting the app only closes the view; every chat keeps running, and each panel shows its chat again when the deck reopens.
 
 <p align="center">
@@ -85,6 +86,7 @@ It installs anything missing along the way: Homebrew, Node, tmux, Go, git, iTerm
 - **Add an account:** in an empty panel, press `+` (or pick *Add account*), choose its subscription, name it, and sign in.
 - **Open a chat:** double-click it in the list on the left, or select it and press Enter.
 - **Resume from any folder:** `/resume` in a Claude chat opens a conversation from any project right in that panel, in its own folder.
+- **Resume from any account:** `/resume` in a Codex chat finds the chats of all your Codex accounts. Press `→` to include other folders.
 - **Panels are panes:** drag the dividers to resize, `⌘⇧↩` to zoom one, `⌘⌥` + arrows to move between them.
 - **Copy text:** drag over it and let go; it is on the clipboard.
 - **Shortcuts:** press `Ctrl+B`, then:
@@ -99,6 +101,22 @@ It installs anything missing along the way: Homebrew, Node, tmux, Go, git, iTerm
   | `l` | hide or show the list |
   | `z` | zoom this panel |
   | `w` | another deck |
+
+## On your phone
+
+Your whole deck in a small app on your phone, over [Tailscale](https://tailscale.com/download), a free private network between your own devices.
+
+1. Install Tailscale on your Mac and sign in.
+2. In a terminal tab, run `agd phone`.
+3. Install Tailscale on your phone with the same account, then scan the code.
+4. Add the page to your home screen to open it like an app and get notifications.
+
+- **Everything a panel does:** read a chat as it works, reply, send photos, answer its questions, stop it, move it to another account, or start a new one.
+- **Told when it matters:** while you are away from the Mac, a notification says when a chat needs you or has finished.
+- **Only your phone gets in:** nothing is opened to the internet. It takes your Tailscale account, that phone, and a code that works once.
+- **Your Mac has to be awake:** chats run on it, so they pause while it sleeps.
+
+`agd phone list` shows the connected phones, `agd phone remove <name>` disconnects one, and `agd phone off` turns it all off.
 
 ## Accounts, folder, updates
 
