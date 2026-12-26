@@ -114,9 +114,19 @@ Your whole deck in a small app on your phone, over [Tailscale](https://tailscale
 - **Everything a panel does:** read a chat as it works, reply, send photos, answer its questions, stop it, move it to another account, or start a new one.
 - **Told when it matters:** while you are away from the Mac, a notification says when a chat needs you or has finished.
 - **Only your phone gets in:** nothing is opened to the internet. It takes your Tailscale account, that phone, and a code that works once.
-- **Your Mac has to be awake:** chats run on it, so they pause while it sleeps.
+- **Your Mac has to be awake:** chats run on it, so they pause while it sleeps. See [Keep the Mac awake](#keep-the-mac-awake).
 
 `agd phone list` shows the connected phones, `agd phone remove <name>` disconnects one, and `agd phone off` turns it all off.
+
+## Keep the Mac awake
+
+Off unless you turn it on. In a terminal tab:
+
+- `agd awake` keeps the Mac working, even with the lid closed, so your chats carry on. The screen still turns off.
+- `agd sleep` lets it sleep as usual again.
+- `agd status` shows which one is on.
+
+It stays on until you run `agd sleep`, also after a restart once you open the deck. On battery it lets the Mac sleep at 10% or less. A closed Mac that is awake uses battery and gets warm, so run `agd sleep` before putting it in a bag.
 
 ## Accounts, folder, updates
 

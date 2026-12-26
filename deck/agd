@@ -6,32 +6,59 @@
 # agd phone          shows the code that connects a phone; agd phone list and
 #                    agd phone remove <name> manage the connected ones, and
 #                    agd phone off closes the deck to phones.
-# Where the keep-awake helper is set up:
 # agd awake          keeps the Mac working while chats run, also with the lid
-#                    closed. This is how it starts out.
-# agd sleep          lets the Mac sleep as usual.
+#                    closed.
+# agd sleep          lets the Mac sleep as usual. This is how it starts out.
 # agd status         shows which of the two is on.
 deck="$HOME/.config/agent-deck"
 if [[ "${1:-}" == phone && -f "$deck/phone/cli.js" ]]; then exec node "$deck/phone/cli.js" "${@:2}"; fi
-if [[ "${1:-}" == (awake|sleep|status) && -x "$deck/awake/stay-awake" ]]; then
-  if [[ "$1" != status ]]; then
-    node -e 'require(process.argv[1]).write({stayAwake:process.argv[2]==="awake"})' "$deck/settings.js" "$1" || exit 1
+if [[ "${1:-}" == (awake|sleep|status) ]]; then
+  helper="$deck/awake/stay-awake" label=local.agent-deck.awake domain="gui/$(id -u)" log="$HOME/Library/Logs/Agent Deck.log"
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+  notes() { grep -a ' Awake: ' "$log" 2>/dev/null; }
+  before=$(notes | wc -l)
+  if [[ "$1" == awake ]]; then
+    fresh=0
+    if [[ ! -x "$helper" || "$helper.m" -nt "$helper" ]]; then
+      xcrun clang -fobjc-arc -O2 -framework Foundation -framework IOKit "$helper.m" -o "$helper.new" && mv -f "$helper.new" "$helper" || { print "The keep-awake helper did not build."; exit 1; }
+      fresh=1
+    fi
+    if (( fresh )) || [[ ! -f "$plist" ]] || ! launchctl print "$domain/$label" >/dev/null 2>&1; then
+      touch "$log"; mkdir -p "${plist:h}"
+      cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array><string>$helper</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+PLIST
+      if launchctl bootout "$domain/$label" 2>/dev/null; then before=$(notes | wc -l); fi
+      for try in {1..20}; do launchctl bootstrap "$domain" "$plist" 2>/dev/null && break; sleep 0.3; done
+      # It says how it stands as soon as it runs.
+      for try in {1..20}; do (( $(notes | wc -l) > before )) && break; sleep 0.25; done
+    fi
+  elif [[ "$1" == sleep ]]; then
+    launchctl bootout "$domain/$label" 2>/dev/null; rm -f "$plist"
   fi
-  if ! node -e 'process.exit(require(process.argv[1]).read().stayAwake===false?1:0)' "$deck/settings.js"; then
-    print "Sleep: the Mac sleeps when you close the lid."
-    exit
-  fi
-  # The helper follows a switch within a few seconds.
-  for try in {1..16}; do
-    if pmset -g assertions | grep -q "Agent Deck chats are running"; then print "Awake: chats keep working with the lid closed."; exit; fi
-    sleep 0.5
-  done
-  if ! pgrep -qf "$deck/awake/stay-awake"; then print "Awake is on, but its helper is not running."; exit 1; fi
-  print "Awake is on, but paused: $(grep ' Awake: ' "$HOME/Library/Logs/Agent Deck.log" | tail -1 | sed 's/.* Awake: //; s/;.*//')."
-  exit
+  if [[ ! -f "$plist" ]]; then print "Sleep: the Mac sleeps as usual, and chats pause with it."; exit 0; fi
+  if ! launchctl print "$domain/$label" 2>/dev/null | grep -q 'state = running'; then print "Awake is on, but its helper is not running. Run agd awake again."; exit 1; fi
+  now=$(notes | tail -1 | sed 's/.* Awake: //; s/;.*//')
+  case "$now" in
+    keeping*) print "Awake: chats keep working, also with the lid closed.";;
+    macOS\ refused*) print "Awake while the lid is open. This macOS does not allow it with the lid closed.";;
+    *) print "Awake is on, but paused: $now.";;
+  esac
+  exit 0
 fi
 if [[ "${1:-}" != run ]]; then
-  if [[ -x "$deck/awake/stay-awake" ]]; then print "Usage: agd run [folder] | phone | awake | sleep | status"; else print "Usage: agd run [folder] | phone"; fi
+  print "Usage: agd run [folder] | phone | awake | sleep | status"
   exit 1
 fi
 pgrep -xq AgentDeck || open -a "Agent Deck"
