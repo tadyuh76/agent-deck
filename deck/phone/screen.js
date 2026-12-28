@@ -170,7 +170,9 @@ function read(raw){
     const {question,body,warning}=heading(lines,text,found.first,0),cut=text.slice(found.last+1,found.hint+2).join(' ').match(/↑ (\d+) more/);
     const steps=text.slice(0,found.first).findLast?.(l=>/^\s+Ask\s+\S.*\bSubmit\s*$/.test(l));
     const review=steps&&/^submit answers/i.test(found.options[0].label);
-    return {question:review?'Send these answers?':question,body:review?[question,body].filter(Boolean).join('\n').trim():steps?'':body,...(warning?{warning}:{}),options:found.options,multiple:found.options.some(o=>o.checked!==undefined),...(steps?{ask:true}:{}),...(cut?{hidden:Number(cut[1])}:{}),...(box?{offer:true}:{})};
+    // How hard the model thinks, set with the arrow keys in Claude's model menu.
+    const effort=text.slice(found.last+1,found.hint+1).join('\n').match(/^\s*[○◐●◉◈]\s+(\w+) effort\b/m)?.[1].toLowerCase();
+    return {...(effort?{effort}:{}),question:review?'Send these answers?':question,body:review?[question,body].filter(Boolean).join('\n').trim():steps?'':body,...(warning?{warning}:{}),options:found.options,multiple:found.options.some(o=>o.checked!==undefined),...(steps?{ask:true}:{}),...(cut?{hidden:Number(cut[1])}:{}),...(box?{offer:true}:{})};
   })():null;
   let working=/esc to interrupt/i.test(footer),activity='';
   for(let i=(box?box.top:end)-1,n=0;i>=0&&n<14;i--,n++){
@@ -183,10 +185,17 @@ function read(raw){
   return {
     working,activity,dialog,
     ready:Boolean(box),draft:box?.draft||'',suggestion:working||dialog?'':box?.suggestion||'',
-    model:status?.[1]||codex?.[1]||'',context:Number(status?.[2].match(/Context ([\d.]+)%/)?.[1]||0),
+    model:status?.[1]||codex?.[1]||'',// Claude names it only at the top of a chat; later on it is in the conversation.
+    effort:codex?.[2]?.toLowerCase()||text.slice(0,8).join('\n').match(/ with (\w+) effort\b/)?.[1].toLowerCase()||'',context:Number(status?.[2].match(/Context ([\d.]+)%/)?.[1]||0),
     mode:footer.match(/(plan|manual|auto) mode on|(accept edits) on|(bypass) permissions on/i)?.slice(1).find(Boolean)?.toLowerCase()||'',
   };
 }
 // The same question on screen as when it was sent to the phone.
 const mark=dialog=>dialog?require('crypto').createHash('sha1').update(JSON.stringify([dialog.question,dialog.body,dialog.options.map(o=>[o.label,o.checked])])).digest('hex').slice(0,16):'';
-module.exports={read,runs,mark};
+// The screen as the phone draws it, without the empty lines at its end.
+function plainRuns(raw){
+  const lines=runs(raw).map(l=>l.map(r=>[r.text,r.fg,r.bg,(r.bold?1:0)|(r.dim?2:0)|(r.italic?4:0)|(r.underline?8:0)|(r.inverse?16:0)]));
+  while(lines.length&&!lines.at(-1).some(r=>r[0].trim()||r[2]!=null||r[3]&16))lines.pop();
+  return lines;
+}
+module.exports={read,runs,plainRuns,mark};

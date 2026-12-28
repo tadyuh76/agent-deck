@@ -4,7 +4,7 @@ import {useEffect,useMemo,useRef,useState} from 'preact/hooks';
 import {Marked} from 'marked';
 import DOMPurify from 'dompurify';
 import {icons,logos} from './icons.gen';
-import {back,call} from './net';
+import {back,call,go} from './net';
 
 export function Icon({name,size=20,tone}:{name:string,size?:number,tone?:string}){return <svg class="icon" width={size} height={size} viewBox="0 0 24 24" fill="currentColor" style={tone?{color:tone}:undefined} aria-hidden="true" dangerouslySetInnerHTML={{__html:icons[name]||icons.tool}}/>;}
 // Colour ids inside a logo are made its own, so two on a page never share one.
@@ -37,6 +37,8 @@ export function Sheet({title,children,tall}:{title?:ComponentChildren,children:C
     </div>
   </div>;
 }
+// A tap on a button beside a text box leaves the box in use, so the keyboard stays up.
+export const hold=(e:MouseEvent)=>{if((e.target as HTMLElement).closest('button'))e.preventDefault();};
 let toastSet:(t:{text:string,at:number}|null)=>void=()=>{};
 export const toast=(text:string)=>toastSet({text,at:Date.now()});
 export const failed=(e:unknown)=>toast((e as Error).message||'Something went wrong. Try again.');
@@ -76,7 +78,7 @@ export async function copy(text:string){try{await navigator.clipboard.writeText(
 let showImage:(url:string)=>void=()=>{};
 export const onImage=(f:(url:string)=>void)=>{showImage=f;};
 export const viewImage=(url:string)=>showImage(url);
-export function openFile(path:string){if(/\.(png|jpe?g|gif|webp|svg)$/i.test(path))showImage(fileUrl(path));else window.open(fileUrl(path),'_blank');}
+export function openFile(path:string){go(location.pathname+'#file='+encodeURIComponent(path));}
 // Links in a message: files on the Mac, pages served on the Mac, or the web.
 function press(e:MouseEvent){
   const el=e.target as HTMLElement,button=el.closest('[data-copy]');

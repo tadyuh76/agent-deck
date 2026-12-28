@@ -4,7 +4,7 @@ const cp=require('child_process'),fs=require('fs'),path=require('path');
 const deck=path.dirname(__dirname),paths=require(deck+'/paths'),env=require(deck+'/terminal-env');
 const {cli,create,moveChat,MoveRefused,panesShowing,repointPanels,running}=require(deck+'/continuation');
 const folders=require(deck+'/folders'),providers=require(deck+'/providers'),panels=require(deck+'/panels'),catalog=require(deck+'/session-catalog');
-const chats=require('./chats'),screen=require('./screen'),{idle}=require('./push');
+const chats=require('./chats'),screen=require('./screen'),models=require('./models'),{scroll,roomy,touch}=require('./fit'),{idle}=require('./push');
 const {tmux,target,capture}=chats;
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 // A problem to show on the phone as it is written.
@@ -33,9 +33,9 @@ function leave(row,text){
     child.stdin.on('error',()=>{});child.stdin.end(text);
   });
 }
-// Types a message into a chat that is ready for one and sends it, seeing that it left the input box.
-// Claude takes it as typed, line by line; Codex takes it as a paste, or the Enter becomes a new line.
-async function write(row,text,patience=1500){
+// Puts text in the input box of a chat that is ready for it. Claude takes it as typed, line by line;
+// Codex takes it as a paste, or the Enter becomes a new line.
+async function fill(row,text){
   const at=target(row.tmux_session),body=text.replace(/\r\n?/g,'\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g,''),lines=body.split('\n');
   if(row.tool==='claude'&&body.length<=6000){
     // A long burst would be taken as a paste, so a long message goes in pieces.
@@ -51,6 +51,16 @@ async function write(row,text,patience=1500){
     await new Promise((resolve,reject)=>{const child=cp.execFile(paths.mux,['-L','agent-deck-managed','load-buffer','-b',name,'-'],{env,timeout:5000},error=>error?reject(error):resolve());child.stdin.on('error',()=>{});child.stdin.end(body);});
     await tmux(['paste-buffer','-p','-r','-d','-b',name,'-t',at]);
   }
+}
+// Takes out what was left unsent in the input box.
+async function clear(row,now){
+  if(!now.draft)return '';
+  for(let n=0;n<40;n++){await press(row,'C-e','C-u');await wait(25);const left=await look(row);if(!left.draft)break;await press(row,'BSpace');}
+  return now.draft;
+}
+// Writes a message and sends it, seeing that it left the input box.
+async function write(row,text,patience=1500){
+  await fill(row,text);
   if(!await until(row,s=>s.draft||s.working,patience,40)&&patience>1500)throw new Problem('Could not send. Try again.');await wait(row.tool==='codex'?160:60);
   for(let tries=0;tries<3;tries++){
     await press(row,'Enter');
@@ -81,11 +91,7 @@ function send(id,text){return inTurn(id,async()=>{
     await pick(row,now,at,text);return {};
   }
   if(!now.ready){await leave(row,text);return {queued:true};}
-  let draft='';
-  if(now.draft){
-    draft=now.draft;
-    for(let n=0;n<40;n++){await press(row,'C-e','C-u');await wait(25);const left=await look(row);if(!left.draft)break;await press(row,'BSpace');}
-  }
+  const draft=await clear(row,now);
   await write(row,text);
   return draft?{draft}:{};
 });}
@@ -122,12 +128,87 @@ function stop(id){return inTurn(id,async()=>{
   await press(row,'Escape');await until(row,s=>!s.working,2500);return {};
 });}
 const KEYS=new Set(['Enter','Escape','Tab','BTab','Up','Down','Left','Right','Space','BSpace','PageUp','PageDown','Home','End','C-c','C-d','C-u','C-r','C-o','C-l','C-b','C-x','C-k','C-s']);
-async function keys(id,{key,text}){
+// Typing in the terminal; one thing after another, as it was typed.
+function keys(id,{key,text,scroll:lines}){return inTurn(id,async()=>{
   const row=chat(id);if(!isLive(row))throw new Problem('This chat is not running.');
-  if(text)await type(row,String(text).slice(0,4000));
-  if(key){if(!KEYS.has(key))throw new Problem('Unknown key.');await press(row,key);}
-  return {};
+  if(key&&!KEYS.has(key))throw new Problem('Unknown key.');
+  await touch(row.tmux_session);
+  if(text){await type(row,String(text).slice(0,4000));if(key)await wait(80);}
+  if(key)await press(row,key);
+  if(lines)await scroll(row.tmux_session,Number(lines)||0);
+  await wait(lines?30:70);
+  const {cols,raw}=await chats.frame(row.tmux_session);return {cols,lines:screen.plainRuns(raw)};
+});}
+
+// ---- Model and effort ----------------------------------------------------
+// Set in the tool's own menu for this one chat, so what new chats start with stays as it was.
+const marked=s=>s.dialog?.options.find(o=>o.current);
+// Moves the menu's mark down to the option wanted; null when it is not there.
+async function seek(row,wanted){
+  let first='';
+  for(let n=0;n<24;n++){
+    const at=marked(await look(row));if(!at)return null;
+    if(wanted(at.label))return at;
+    const here=at.number+at.label;if(here===first)return null;first||=here;
+    await press(row,'Down');
+    if(!await until(row,s=>{const o=marked(s);return o&&o.number+o.label!==here;},900,30))return null;
+  }
+  return null;
 }
+async function claudeMenu(row,model,effort){
+  if(model&&!await seek(row,label=>models.is(model,label)))throw 0;
+  if(effort){
+    const order=models.EFFORTS;
+    for(let n=0;n<order.length;n++){
+      const now=(await look(row)).dialog?.effort;if(!now)break;
+      if(now===effort)break;
+      await press(row,order.indexOf(now)<order.indexOf(effort)?'Right':'Left');
+      if(!await until(row,s=>s.dialog?.effort&&s.dialog.effort!==now,900,30))break;
+    }
+  }
+  await press(row,'s');
+}
+async function codexMenu(row,model,effort){
+  if(model&&!await seek(row,label=>models.is(model,label)))throw 0;
+  await press(row,'Enter');
+  if(!await until(row,s=>/reasoning/i.test(s.dialog?.question||''),3000,50))throw 0;
+  const named=label=>label.toLowerCase().startsWith((models.effortNames[effort]||effort).toLowerCase());
+  if(effort&&!await seek(row,named)){
+    if(!await seek(row,label=>/^more reasoning/i.test(label)))throw 0;
+    await press(row,'Enter');
+    if(!await until(row,s=>/advanced/i.test(s.dialog?.question||''),3000,50)||!await seek(row,named))throw 0;
+  }
+  await press(row,'s');
+}
+function tune(id,{model:value,effort}){return inTurn(id,async()=>{
+  let row=chat(id);const account=chats.account(row.account),list=await models.offered(account),model=value?list.find(m=>m.value===value):null;
+  if(!list.length||(value&&!model)||(effort&&!models.EFFORTS.includes(effort)))throw new Problem('That is not available here.');
+  if(!isLive(row)){await start(row);row=chat(id);}
+  const now=await until(row,s=>s.ready||(s.dialog&&!s.dialog.offer),20000,120);
+  if(now?.dialog&&!now.dialog.offer)throw new Problem('Answer the question first.');
+  if(!now)throw new Problem('This chat is not ready yet. Try again.');
+  chats.tuning.add(id);
+  const draft=await clear(row,now);let shrink=async()=>{};
+  try{
+    shrink=await roomy(row.tmux_session);
+    await type(row,'/model');
+    if(!await until(row,s=>s.draft==='/model',2500,40))throw 0;
+    await wait(120);await press(row,'Enter');
+    if(!await until(row,s=>/select model/i.test(s.dialog?.question||''),5000,50))throw 0;
+    await (row.tool==='codex'?codexMenu:claudeMenu)(row,model,effort);
+    // A long chat asks once more, since the new model has to read it all again.
+    const after=await until(row,s=>s.ready||/^switch model/i.test(s.dialog?.question||''),4000,60);
+    if(after?.dialog&&!after.dialog.offer){if(!/^yes/i.test(marked(after)?.label||''))throw 0;await press(row,'Enter');}
+    if(!await until(row,s=>s.ready&&(!model||!s.model||models.is(model,s.model)),6000,80))throw 0;
+    return {};
+  }catch(error){
+    // Leaves no menu open and nothing typed behind.
+    for(let n=0;n<4;n++){const s=await look(row);if(!s.dialog||s.dialog.offer||!/model|reasoning/i.test(s.dialog.question))break;await press(row,'Escape');await wait(350);}
+    const left=await look(row);if(left.draft==='/model')await clear(row,left);
+    if(error)throw error;
+    throw new Problem('Could not change it. Try again.');
+  }finally{await shrink();if(draft)await fill(row,draft).catch(()=>{});chats.tuning.delete(id);}
+});}
 
 // A chat started here takes an empty panel on the Mac, so it is there to come back to: in the tab
 // it was started in, or else, while nobody is at the Mac, in any tab. Only a panel that already
@@ -142,13 +223,14 @@ async function showOnMac(id){
     if(free)panels.request(free,{open:id});
   }catch{}
 }
-async function begin({folder,slot,text,model,tab}){
+async function begin({folder,slot,text,model,effort,tab}){
   const account=chats.account(slot);if(!account)throw new Problem('Choose an account.');
   const dir=folders.resolve(folder||'');
   try{if(!fs.statSync(dir).isDirectory())throw 0;}catch{throw new Problem('That folder does not exist.');}
   if(!providers.installed(account))throw new Problem(providers.of(account).name+' is not installed.');
   const provider=providers.of(account);
-  const add=['add',dir,'-c',account.tool,'-g',folders.group(dir,account),'--account',account.slot,'--no-parent',...(model?['--model',model]:[]),'--json'];
+  if(model||effort){const list=await models.offered(account);if((model&&!list.some(m=>m.value===model))||(effort&&!models.EFFORTS.includes(effort)))throw new Problem('That is not available here.');}
+  const add=['add',dir,'-c',account.tool,'-g',folders.group(dir,account),'--account',account.slot,'--no-parent',...(model?['--model',model]:[]),...(effort?['--effort',effort]:[]),'--json'];
   const made=provider.namesChats?await create([...add,'-t',chats.freeTitle(dir,'New conversation')],account.slot,dir).catch(error=>{if(!/duplicate|already exists|already registered/i.test(error.message))throw error;return create(add,account.slot,dir,'New conversation');}):await create(add,account.slot,dir);
   if(provider.namesChats)await cli(['session','set-title-lock',made.id,'off','--json']);
   if(tab&&chats.tabs().some(t=>t.id===tab))chats.place(made.id,tab);
@@ -173,4 +255,4 @@ function move(id,slot){return inTurn(id,async()=>{
     throw error;
   }
 });}
-module.exports={Problem,send,choose,dismiss,stop,keys,begin,open,close,move,isLive,look};
+module.exports={Problem,send,choose,dismiss,stop,keys,tune,begin,open,close,move,isLive,look};

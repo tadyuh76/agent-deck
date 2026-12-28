@@ -1,11 +1,13 @@
 // One chat: what was said and done, its questions, and writing to it.
 import {memo} from 'preact/compat';
 import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'preact/hooks';
-import {Diff,Icon,Logo,Sheet,Spin,Text,ago,copy,diffHtml,failed,fileUrl,openFile,toast,tones,viewImage} from './parts';
+import {Diff,Icon,Logo,Sheet,Spin,Text,ago,copy,diffHtml,failed,fileUrl,hold,openFile,toast,tones,viewImage} from './parts';
 import {back,call,go,keep} from './net';
 import {AccountList} from './accounts';
+import {Tuner,effortName,find,modelName,useModels,type Choice} from './tune';
+import {Docs,FileList,type Doc} from './file';
 
-export type Item={id:string,kind:string,text?:string,at?:number,icon?:string,title?:string,detail?:string,done?:boolean,ok?:boolean,added?:number,removed?:number,images?:number,questions?:any[],answers?:{question:string,answer:string}[],plan?:string,tone?:string,command?:boolean};
+export type Item={id:string,kind:string,text?:string,at?:number,icon?:string,title?:string,detail?:string,done?:boolean,ok?:boolean,added?:number,removed?:number,images?:number,questions?:any[],answers?:{question:string,answer:string}[],plan?:string,tone?:string,command?:boolean,files?:Doc[]};
 export type ChatData={id:string,items:Item[],more:boolean,state:any,gone?:boolean};
 export function merge(old:ChatData|null,news:any):ChatData{
   if(news.gone)return {id:news.id,items:[],more:false,state:null,gone:true};
@@ -24,12 +26,13 @@ function Said({item,chat}:{item:Item,chat:string}){
     {(photos.length>0||Boolean(item.images))&&<div class="photos">{photos.map(p=>/\.pdf$/.test(p)?<button class="pdf" onClick={()=>openFile(p)}><Icon name="file"/>PDF</button>:<img loading="lazy" src={fileUrl(p)} onClick={()=>viewImage(fileUrl(p))} alt="Photo"/>)}{!photos.length&&Array.from({length:item.images||0},(_,n)=><img loading="lazy" src={`/api/chats/${chat}/image/${encodeURIComponent(item.id)}/${n}`} onClick={e=>viewImage((e.target as HTMLImageElement).src)} alt="Photo"/>)}</div>}
     {text&&<div class={'bubble'+(item.command?' command':'')+(long&&!open?' cut':'')}>{text}</div>}
     {long&&<button class="link" onClick={()=>setOpen(!open)}>{open?'Less':'More'}</button>}
+    {item.files&&<Docs files={item.files}/>}
   </div>;
 }
 function Plan({text}:{text:string}){const [open,setOpen]=useState(false);return <div class="plan"><div class={open?'':'cut'}><Text>{text}</Text></div><button class="link" onClick={()=>setOpen(!open)}>{open?'Less':'Whole plan'}</button></div>;}
 const One=memo(function One({item,chat}:{item:Item,chat:string}){
   if(item.kind==='user')return <Said item={item} chat={chat}/>;
-  if(item.kind==='assistant')return <Text>{item.text||''}</Text>;
+  if(item.kind==='assistant')return item.files?<div><Text>{item.text||''}</Text><Docs files={item.files}/></div>:<Text>{item.text||''}</Text>;
   if(item.plan)return item.done?<Plan text={item.plan}/>:null;
   if(item.answers)return <div class="answers">{item.answers.map(a=><div><span>{a.question}</span><b>{a.answer}</b></div>)}</div>;
   return <div class={'note'+(item.tone==='error'?' error':'')}>{item.text}</div>;
@@ -149,6 +152,7 @@ export function Chat({id,data,hash,known}:{id:string,data:ChatData|null,hash:str
   },[id,items,loading]);
   const scrolled=()=>{const s=scroller.current!,gap=s.scrollHeight-s.scrollTop-s.clientHeight;stick.current=gap<60;setFar(gap>500);if(s.scrollTop<300&&canMore&&!loading)void loadOlder();};
   const send=async(said=withPhotos(text,photos),typed=true)=>{
+    if(state?.dialog){(document.activeElement as HTMLElement|null)?.blur();return;}
     if(!said||(typed&&!ready))return;
     const entry={key:Date.now(),text:said,at:Date.now()},before=text;setSending(l=>[...l,entry]);stick.current=true;if(typed){write('');clear();}navigator.vibrate?.(8);
     try{const r=await call('chats/'+id+'/send',{text:said});if(r.draft)setFromMac(r.draft);}
@@ -156,11 +160,13 @@ export function Chat({id,data,hash,known}:{id:string,data:ChatData|null,hash:str
   };
   const stop=async()=>{setStopping(true);try{await call('chats/'+id+'/stop',{});}catch(e){failed(e);setStopping(false);}};
   const blocks=useMemo(()=>{const out:({one:Item}|{steps:Item[]})[]=[];for(const i of items){const step=i.kind==='tool'&&!i.answers&&!i.plan;const last=out[out.length-1] as any;if(step){if(last?.steps)last.steps.push(i);else out.push({steps:[i]});}else out.push({one:i});}return out;},[items]);
+  // A question that comes up while something is being typed waits above the box until that is done.
+  const [typing,setTyping]=useState(false),answer=()=>(document.activeElement as HTMLElement|null)?.blur(),box=(e:FocusEvent)=>e.target instanceof HTMLTextAreaElement;
   const account=state?.account||known?.account,title=state?.title||known?.title||'',asks=state?.dialog,step=hash.startsWith('step=')?items.find(i=>i.id===hash.slice(5)):null;
   return <div class="page chat">
     <header class="bar">
       <button class="tap" aria-label="Back" onClick={back}><Icon name="back" size={24}/></button>
-      <button class="heading" onClick={()=>go(location.pathname+'#menu')}><b>{title}</b>{account&&<small><Logo of={account.provider} size={13}/><span class="tint" style={{'--a':account.color} as any}>{account.name}</span><span>{state?.folder||known?.folder}</span></small>}</button>
+      <button class="heading" onClick={()=>go(location.pathname+'#menu')}><b>{title}</b>{account&&<Facts account={account} state={state} folder={state?.folder||known?.folder}/>}</button>
       <button class="tap" aria-label="Terminal screen" disabled={!state?.live} onClick={()=>go('/c/'+id+'/screen')}><Icon name="terminal"/></button>
       <button class="tap" aria-label="More" onClick={()=>go(location.pathname+'#menu')}><Icon name="more"/></button>
     </header>
@@ -174,7 +180,9 @@ export function Chat({id,data,hash,known}:{id:string,data:ChatData|null,hash:str
         {sending.map(s=><div class="later" key={s.key}><Said item={{id:'sending',kind:'user',text:s.text}} chat={id}/><small>{state?.ready||!state?'Sending':'Waiting to start'}</small></div>)}
       </div></div>
       {far&&<button class="latest" aria-label="Latest" onClick={()=>{stick.current=true;scroller.current!.scrollTop=scroller.current!.scrollHeight;}}><Icon name="latest"/></button>}
-      {asks?<Question id={id} dialog={asks} wait={()=>{}}/>:<div class="dock">
+      {asks&&!typing&&<Question id={id} dialog={asks} wait={()=>{}}/>}
+      <div class="dock" hidden={Boolean(asks)&&!typing} onMouseDown={hold} onFocusIn={e=>{if(box(e))setTyping(true);}} onFocusOut={e=>{if(box(e))setTyping(false);}}>
+        {asks&&<button class="chip asks" onClick={answer}><Icon name="question" size={16}/><span>{asks.title||asks.question}</span><b>Answer</b></button>}
         {state?.working&&<div class="activity"><Spin size={13}/><span class="grow">{state.activity||'Working'}</span></div>}
         {state?.live&&!state.working&&state.suggestion&&!text&&!photos.length&&<button class="chip suggest" onClick={()=>write(state.suggestion)}><Icon name="reply" size={15}/><span>{state.suggestion}</span></button>}
         {(fromMac||state?.draft)&&!text&&<button class="chip suggest" onClick={()=>{write(fromMac||state.draft);setFromMac('');}}><Icon name="draft" size={15}/><span>{fromMac||state.draft}</span></button>}
@@ -183,19 +191,32 @@ export function Chat({id,data,hash,known}:{id:string,data:ChatData|null,hash:str
           {state?.working&&!text.trim()&&!photos.length?<button class="send stop" aria-label="Stop" disabled={stopping} onClick={stop}>{stopping?<Spin/>:<Icon name="stop" size={18}/>}</button>
             :<button class="send" aria-label="Send" disabled={(!text.trim()&&!photos.length)||!ready} onClick={()=>void send()}><Icon name="up"/></button>}
         </div>
-      </div>}
+      </div>
     </>}
     {step&&<StepSheet chat={id} item={step}/>}
-    {hash==='menu'&&state&&<Menu id={id} state={state}/>}
     {hash==='move'&&state&&<Move id={id} state={state}/>}
+    {hash==='files'&&<FileList chat={id}/>}
   </div>;
 }
 
-function Menu({id,state}:{id:string,state:any}){
-  const [busy,setBusy]=useState('');
+// Whose chat it is, where it works and what it runs on, in one line.
+function Facts({account,state,folder}:{account:any,state:any,folder?:string}){
+  return <small><Logo of={account.provider} size={13}/><span class="tint" style={{'--a':account.color} as any}>{account.name}</span><span class="short">{folder}</span>{state?.model&&<span class="model">{modelName(state.model)}{state.effort&&' '+effortName(state.effort)}<Icon name="down" size={13}/></span>}</small>;
+}
+export function Menu({id,state}:{id:string,state:any}){
+  const [busy,setBusy]=useState(''),list=useModels(state.live?state.account.slot:undefined),[want,setWant]=useState<Choice|null>(null),next=useRef<Choice|null>(null),running=useRef(false);
+  const now=want||{model:find(list,state.model)?.value,effort:state.effort||undefined};
+  // Shown at once; the last one tapped is what the chat ends up with.
+  const tune=async(c:Choice)=>{
+    setWant(c);next.current=c;navigator.vibrate?.(8);if(running.current)return;running.current=true;
+    try{while(next.current){const v=next.current;next.current=null;await call('chats/'+id+'/tune',v);}await new Promise(r=>setTimeout(r,1200));}catch(e){next.current=null;failed(e);}
+    running.current=false;if(!next.current)setWant(null);else void tune(next.current);
+  };
   const act=async(verb:string)=>{setBusy(verb);try{await call('chats/'+id+'/'+verb,{});back();}catch(e){failed(e);setBusy('');}};
   return <Sheet title={state.title}>
-    <div class="facts">{state.model&&<span>{state.model}</span>}{state.context>0&&<span class="with-icon"><i class="meter" style={{'--v':state.context+'%'} as any}/>{state.context}% used</span>}{state.mode&&state.mode!=='bypass'&&<span class="cap">{state.mode}</span>}</div>
+    {state.live&&<Tuner list={list} model={now.model} effort={now.effort} busy={Boolean(want)} note={state.context>=25?'A new model reads this chat again, which uses more of the limit once.':''} change={c=>void tune(c)}/>}
+    <div class="facts">{state.context>0&&<span class="with-icon"><i class="meter" style={{'--v':state.context+'%'} as any}/>Context {Math.round(state.context)}%</span>}{state.mode&&state.mode!=='bypass'&&<span class="cap">{state.mode}</span>}</div>
+    <button class="row" onClick={()=>go('/c/'+id+'#files',true)}><Icon name="file"/><span class="grow">Files</span></button>
     <button class="row" onClick={()=>go('/c/'+id+'#move',true)}><Icon name="swap"/><span class="grow">Move to another account</span></button>
     {state.live?<button class="row" disabled={Boolean(busy)} onClick={()=>act('close')}><Icon name="power"/><span class="grow">{state.working?'Stop and close':'Close'}</span>{busy==='close'&&<Spin/>}</button>
       :<button class="row" disabled={Boolean(busy)} onClick={()=>act('open')}><Icon name="play"/><span class="grow">Open again</span>{busy==='open'&&<Spin/>}</button>}
@@ -215,23 +236,70 @@ const color=(c:any)=>c==null?undefined:typeof c==='string'?c:c<16?ANSI[c]:c<232?
 const wideChar=(c:string)=>/[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]|\p{Emoji_Presentation}/u.test(c);
 // Marks a phone would draw as emoji or empty boxes.
 const MARK:Record<string,string>={'⏺':'●','⏵':'►','⏸':'‖','⏹':'■'};
-function Line({runs}:{runs:any[]}){
-  return <div>{runs.length?runs.map(([t,fg,bg,f])=>{
+// Claude Code and Codex keep two columns at the left for their marks. They can be drawn
+// narrower where every line leaves the second one free or is a rule.
+const start=(runs:any[])=>{let t='';for(const r of runs){t+=r[0];if(t.length>4)break;}return [...t.replace(/\u00a0/g,' ')];};
+const RULE=/^[─━═╌▔▁]$/;
+function hangs(lines:any[][]){
+  return lines.every(l=>{const [a,b]=start(l);if(a===undefined)return true;if(/[│┃╭╮╰╯┌└├╔╚║]/.test(a))return false;
+    return b===undefined||b===' '||RULE.test(a)||(a===' '&&/─\s*$/.test(l[l.length-1][0]));});
+}
+function Line({runs,hang}:{runs:any[],hang?:boolean}){
+  if(hang&&runs.length){
+    const [a,b]=start(runs);
+    if(b===' '&&!RULE.test(a)){
+      let cut=2;const rest=runs.map(([t,...s])=>{const c=[...t],n=Math.min(cut,c.length);cut-=n;return [c.slice(n).join(''),...s];}).filter(r=>r[0]);
+      return <div><span class="mark"><Runs runs={[[a,...runs[0].slice(1)]]}/></span><Runs runs={rest}/></div>;
+    }
+  }
+  return <div>{runs.length?<Runs runs={runs}/>:' '}</div>;
+}
+function Runs({runs}:{runs:any[]}){
+  return <>{runs.map(([t,fg,bg,f])=>{
     const a=color(f&16?(bg??0):fg),b=color(f&16?(fg??7):bg),style={color:a,background:b,fontWeight:f&1?600:undefined,opacity:f&2?.6:undefined,fontStyle:f&4?'italic':undefined,textDecoration:f&8?'underline':undefined};
     return <span style={style}>{/^[\x20-\x7e]*$/.test(t)?t:[...t].map(c=>/[\x20-\x7e\u00c0-\u1ef9]/.test(c)?c:<i style={{width:wideChar(c)?'2ch':'1ch'}}>{MARK[c]||c}</i>)}</span>;
-  }):' '}</div>;
+  })}</>;
 }
-const KEYS:[string,string,string?][]=[['Escape','Esc'],['Tab','Tab'],['BTab','Shift Tab'],['Up','','up'],['Down','','latest'],['Left','','back'],['Right','','right'],['Enter','Enter'],['Space','Space'],['C-c','Ctrl C'],['C-o','Ctrl O'],['C-u','Ctrl U'],['PageUp','Page up'],['PageDown','Page down']];
-export function ScreenView({id,title}:{id:string,title:string}){
-  const [lines,setLines]=useState<any[][]>([]),[text,setText]=useState(''),poke=useRef(()=>{}),box=useRef<HTMLDivElement>(null),[size,setSize]=useState(0);
-  const wide=lines.reduce((n,l)=>Math.max(n,l.reduce((s,r)=>s+r[0].trimEnd().length,0)),40);
-  useEffect(()=>{let on=true,timer=0;const look=async()=>{clearTimeout(timer);if(document.visibilityState==='visible')try{const r=await call('chats/'+id+'/screen');if(on)setLines(r.lines);}catch(e){if(on&&(e as any).status){failed(e);back();return;}}if(on)timer=window.setTimeout(look,700);};poke.current=()=>{setTimeout(look,120);};void look();return()=>{on=false;clearTimeout(timer);};},[id]);
-  useLayoutEffect(()=>{const b=box.current!;const fit=()=>setSize(Math.max(7.4,Math.min(14,(b.clientWidth-20)/(wide*.602))));fit();const o=new ResizeObserver(fit);o.observe(b);return()=>o.disconnect();},[wide]);
-  const press=(body:any)=>{call('chats/'+id+'/keys',body).then(()=>poke.current(),failed);};
+const KEYS:[string,string,string?][]=[['Escape','Esc'],['Tab','Tab'],['BTab','⇧Tab'],['Left','','back'],['Up','','up'],['Down','','latest'],['Right','','right']];
+const MORE:[string,string,string?][]=[['C-c','^C'],['C-o','^O'],['C-r','^R'],['C-u','^U'],['Space','Space'],['BSpace','⌫'],['PageUp','PgUp'],['PageDown','PgDn']];
+// Text size when the terminal takes the phone's own size, and the room one row needs.
+const SIZE=11.5,ROW=1.42,SIDES=8;
+let ratio=0;
+function charWidth(box:HTMLElement){if(!ratio){const s=document.createElement('span');s.className='term';s.style.cssText='position:absolute;visibility:hidden;padding:0;font-size:100px';s.textContent='0'.repeat(20);box.append(s);ratio=s.getBoundingClientRect().width/2000||.602;s.remove();}return ratio;}
+export function ScreenView({id,state,title}:{id:string,state:any,title:string}){
+  const [shot,setShot]=useState<{lines:any[][],cols:number}|null>(null),[text,setText]=useState(''),[more,setMore]=useState(()=>keep.get('keys')==='1'),[size,setSize]=useState(SIZE);
+  const poke=useRef(()=>{}),box=useRef<HTMLDivElement>(null),room=useRef({width:0,height:0,cols:0,rows:0}),stick=useRef(true),touched=useRef(false),cols=shot?.cols||0;
+  const hang=shot!==null&&state?.tool!=='shell'&&hangs(shot.lines);
+  // The size asked for is that of the page without the keyboard, so typing does not reshape the terminal.
+  const measure=()=>{
+    const b=box.current!,r=room.current,w=charWidth(b);if(b.clientWidth!==r.width)Object.assign(r,{width:b.clientWidth,height:0});
+    if(b.clientHeight>r.height)r.height=b.clientHeight;
+    r.cols=Math.floor((r.width-SIDES)/(w*SIZE));r.rows=Math.floor((r.height-12)/(SIZE*ROW));
+    if(cols)setSize(Math.max(7.4,Math.min(14,(r.width-SIDES)/(cols*w))));
+    if(stick.current)b.scrollTop=b.scrollHeight;
+  };
+  useLayoutEffect(()=>{measure();const o=new ResizeObserver(measure);o.observe(box.current!);return()=>o.disconnect();},[cols]);
+  useLayoutEffect(()=>{if(stick.current)box.current!.scrollTop=box.current!.scrollHeight;},[shot,size]);
+  useEffect(()=>{let on=true,timer=0;const look=async()=>{clearTimeout(timer);if(document.visibilityState==='visible')try{const r=await call('chats/'+id+'/screen?cols='+room.current.cols+'&rows='+room.current.rows+(touched.current?'&touched':''));touched.current=false;if(on)setShot(r);}catch(e){if(on&&(e as any).status){failed(e);back();return;}}if(on)timer=window.setTimeout(look,600);};poke.current=()=>{clearTimeout(timer);timer=window.setTimeout(look,150);};void look();return()=>{on=false;clearTimeout(timer);};},[id]);
+  const press=(body:any)=>{stick.current=true;return call('chats/'+id+'/keys',body).then(r=>{setShot(r);poke.current();},failed);};
+  // Pulling past the end of what is here scrolls the terminal itself.
+  const pull=useRef({y:0,left:0,lines:0,busy:false});
+  const scroll=async(n:number)=>{const p=pull.current;p.lines+=n;if(p.busy)return;p.busy=true;while(p.lines){const v=p.lines;p.lines=0;try{setShot(await call('chats/'+id+'/keys',{scroll:v}));}catch(e){failed(e);p.lines=0;}}p.busy=false;poke.current();};
+  const moved=(e:TouchEvent)=>{
+    const p=pull.current,b=box.current!,y=e.touches[0].clientY,d=y-p.y;p.y=y;if(e.touches.length>1)return;
+    if(!(d>0?b.scrollTop<=0:b.scrollTop+b.clientHeight>=b.scrollHeight-1)){p.left=0;return;}
+    p.left+=d;const n=Math.trunc(p.left/STEP);if(n){p.left-=n*STEP;void scroll(-n);}
+  };
+  const button=([key,label,icon]:[string,string,string?])=><button class={label.length>3?'long':''} aria-label={label||key} onClick={()=>void press({key})}>{icon?<Icon name={icon} size={18}/>:label}</button>;
   return <div class="page terminal">
-    <header class="bar"><button class="tap" aria-label="Back" onClick={back}><Icon name="back" size={24}/></button><div class="heading"><b>{title}</b></div></header>
-    <div class="scroll" ref={box}><div class="term" style={{fontSize:size+'px'}}>{lines.map(l=><Line runs={l}/>)}</div></div>
-    <div class="keys">{KEYS.map(([key,label,icon])=><button aria-label={label||key} onPointerDown={e=>e.preventDefault()} onClick={()=>press({key})}>{icon?<Icon name={icon} size={18}/>:label}</button>)}</div>
-    <form class="composer" onSubmit={e=>{e.preventDefault();if(!text)return;press({text});setText('');}}><input value={text} onInput={e=>setText((e.target as HTMLInputElement).value)} placeholder="Type into the terminal" autocapitalize="off" autocomplete="off" spellcheck={false}/><button class="send" disabled={!text} aria-label="Type"><Icon name="up"/></button></form>
+    <header class="bar"><button class="tap" aria-label="Back" onClick={back}><Icon name="back" size={24}/></button><button class="heading" onClick={()=>go(location.pathname+'#menu')}><b>{title}</b>{state?.account&&<Facts account={state.account} state={state} folder={state.folder}/>}</button>{state?.working&&<span class="tap" role="status" aria-label="Working"><Spin/></span>}</header>
+    <div class="scroll" ref={box} onScroll={()=>{const b=box.current!;stick.current=b.scrollHeight-b.scrollTop-b.clientHeight<24;}} onTouchStart={e=>{touched.current=true;pull.current.y=e.touches[0].clientY;pull.current.left=0;}} onTouchMove={moved}>{shot?<div class="term" style={{fontSize:size+'px'}}>{shot.lines.map(l=><Line runs={l} hang={hang}/>)}</div>:<div class="wait"><Spin/></div>}</div>
+    <div class="typing" onMouseDown={hold}>
+      <div class="keys">{KEYS.map(button)}<button aria-label="More keys" aria-expanded={more} onClick={()=>{keep.set('keys',more?'':'1');setMore(!more);}}><Icon name="more" size={18}/></button>{more&&MORE.map(button)}</div>
+      <form class="composer" onSubmit={e=>{e.preventDefault();void press(text?{text,key:'Enter'}:{key:'Enter'});setText('');}}><input value={text} onInput={e=>setText((e.target as HTMLInputElement).value)} placeholder="Type into the terminal" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck={false} enterkeyhint="send"/>
+        {text&&<button type="button" class="chip" aria-label="Type without Enter" onClick={()=>{void press({text});setText('');}}>Type</button>}<button class="send" aria-label={text?'Type and press Enter':'Enter'}><Icon name="enter"/></button></form>
+    </div>
   </div>;
 }
+// How far a finger moves for one turn of the wheel.
+const STEP=14;

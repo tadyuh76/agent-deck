@@ -6,9 +6,9 @@ const http=require('http'),fs=require('fs'),path=require('path'),crypto=require(
 const deck=path.dirname(__dirname),{logFile,home}=require(deck+'/paths');
 const usage=require(deck+'/account-usage'),registry=require(deck+'/account-registry'),folders=require(deck+'/folders'),providers=require(deck+'/providers'),settings=require(deck+'/settings');
 const {choices}=require(deck+'/continuation');
-const devices=require('./devices'),push=require('./push'),chats=require('./chats'),act=require('./act'),screen=require('./screen'),links=require('./links');
+const devices=require('./devices'),push=require('./push'),chats=require('./chats'),act=require('./act'),screen=require('./screen'),fit=require('./fit'),models=require('./models'),links=require('./links'),files=require('./files');
 const {Conversation}=require('./transcript'),{Problem}=act;
-const {PORT,HTTPS}=require('./service'),DIST=__dirname+'/dist',UPLOADS=devices.folder+'/photos';
+const {PORT,HTTPS}=require('./service'),DIST=__dirname+'/dist',{UPLOADS}=files;
 const log=text=>fs.appendFileSync(logFile,new Date().toISOString()+' Phone: '+String(text).replace(/\s+/g,' ').trim()+'\n');
 let me={};
 
@@ -76,7 +76,7 @@ let wake=()=>{};
 // One open chat, for everyone looking at it.
 const open=new Map();
 class Viewer{
-  constructor(id){this.id=id;this.clients=new Set();this.conv=null;this.state=null;this.stateText='';this.checked=0;this.left=Date.now();}
+  constructor(id){this.id=id;this.clients=new Set();this.conv=null;this.state=null;this.stateText='';this.checked=0;this.left=Date.now();this.places=new Set();}
   static of(id){let v=open.get(id);if(!v){if(!chats.one(id))return null;v=new Viewer(id);open.set(id,v);}v.left=Date.now();return v;}
   locate(){
     const row=this.row=chats.one(this.id);if(!row)return false;
@@ -87,9 +87,14 @@ class Viewer{
   async look(){
     const row=this.row;let now=null;
     try{now=screen.read(await chats.capture(row.tmux_session));}catch{}
+    // A look that failed or caught the screen half drawn changes nothing yet: what is being typed
+    // on the phone would be interrupted for it.
+    const before=this.state,half=!now||(before?.dialog&&!now.dialog&&!now.ready&&!now.working);
+    if(before?.live&&(chats.tuning.has(this.id)||(half&&(this.misses=(this.misses||0)+1)<3)))return before;
+    this.misses=0;
     const asks=now?.dialog&&!now.dialog.offer?this.explain(now.dialog):null;
     const known=roster.find(c=>c.id===this.id);
-    return {live:Boolean(now),ready:Boolean(now?.ready),working:Boolean(now?.working),activity:now?.activity||'',dialog:asks,suggestion:now?.suggestion||'',draft:now?.draft||'',model:now?.model||'',context:now?.context||0,mode:now?.mode||'',
+    return {live:Boolean(now),ready:Boolean(now?.ready),working:Boolean(now?.working),activity:now?.activity||'',dialog:asks,suggestion:now?.suggestion||'',draft:now?.draft||'',model:now?.model||before?.model||'',effort:(row.tool==='claude'&&this.conv?.effort)||now?.effort||(now?.model?'':before?.effort)||'',context:now?.context||0,mode:now?.mode||'',
       title:chats.named(row.title,known?.title&&!/^New chat$/.test(known.title)?known.title:this.conv?.items.find(i=>i.kind==='user'&&!i.command)?.text.slice(0,80)),account:chats.person(row.account),folder:chats.folderName(row.project_path),tool:row.tool,readable:Boolean(this.conv),queued:this.conv?.queued||[]};
   }
   // Fills in what does not fit on the chat's screen: a whole command, change, plan or list of
@@ -124,7 +129,9 @@ class Viewer{
     }
     return value;
   }
-  snapshot(){return {id:this.id,reset:true,items:this.conv?.items.slice(-120)||[],more:Boolean(this.conv&&(this.conv.more||this.conv.items.length>120)),state:this.state};}
+  // Messages as the phone gets them, with the files they mean.
+  marked(items){return files.mark(items,this.row?.project_path,this.places);}
+  snapshot(){return {id:this.id,reset:true,items:this.marked(this.conv?.items.slice(-120)||[]),more:Boolean(this.conv&&(this.conv.more||this.conv.items.length>120)),state:this.state};}
   send(value){for(const res of this.clients)emit(res,'chat',{id:this.id,...value});}
   async run(){
     if(this.running)return;this.running=true;
@@ -134,7 +141,7 @@ class Viewer{
         if(Date.now()-this.checked>2000){this.checked=Date.now();if(this.locate())Object.assign(out,this.snapshot());}
         if(!this.row){this.send({gone:true});break;}
         const news=this.conv?.newer();
-        if(news&&!out.reset){if(news.reset)Object.assign(out,this.snapshot());else if(news.items.length)out.items=news.items;}
+        if(news&&!out.reset){if(news.reset)Object.assign(out,this.snapshot());else if(news.items.length)out.items=this.marked(news.items);}
         const state=await this.look(),text=JSON.stringify(state);
         if(text!==this.stateText){this.stateText=text;this.state=state;out.state=state;}
         if(Object.keys(out).length)this.send(out);
@@ -157,26 +164,13 @@ const touch=id=>{const v=open.get(id);if(v){v.hot=Date.now()+4000;v.wake?.();}wa
 function body(req,limit=1<<20){return new Promise((resolve,reject)=>{const parts=[];let size=0;req.on('data',d=>{size+=d.length;if(size>limit){reject(new Problem('That is too large.'));req.destroy();}else parts.push(d);});req.on('end',()=>resolve(Buffer.concat(parts)));req.on('error',reject);});}
 const json=async req=>{try{return JSON.parse((await body(req)).toString('utf8')||'{}');}catch(error){if(error instanceof Problem)throw error;throw new Problem('Could not read that.');}};
 function reply(res,status,value,headers={}){const text=JSON.stringify(value);res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store',...headers});res.end(text);}
-const TYPES={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json','.webmanifest':'application/manifest+json','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp','.svg':'image/svg+xml','.woff2':'font/woff2','.pdf':'application/pdf','.mp4':'video/mp4','.mov':'video/quicktime','.webm':'video/webm','.mp3':'audio/mpeg','.wav':'audio/wav','.m4a':'audio/mp4'};
-const SAFE={'x-content-type-options':'nosniff','referrer-policy':'no-referrer','x-frame-options':'DENY','content-security-policy':"default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"};
+const TYPES={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.wasm':'application/wasm','.webmanifest':'application/manifest+json','.css':'text/css; charset=utf-8','.png':'image/png','.woff2':'font/woff2'};
+const SAFE={'x-content-type-options':'nosniff','referrer-policy':'no-referrer','x-frame-options':'DENY','content-security-policy':"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"};
 function page(res,url){
-  let file=path.normalize(url.pathname);if(file==='/'||/^\/(c|new|limits)(\/|$)/.test(file))file='/index.html';
+  let file=path.normalize(url.pathname);if(file==='/'||/^\/(c|new|limits|files)(\/|$)/.test(file))file='/index.html';
   const full=DIST+file;if(!full.startsWith(DIST+'/')||!fs.existsSync(full)||!fs.statSync(full).isFile()){res.writeHead(404,SAFE);return res.end();}
   res.writeHead(200,{...SAFE,'content-type':TYPES[path.extname(full)]||'application/octet-stream','cache-control':file.startsWith('/a/')?'public, max-age=31536000, immutable':'no-cache'});
   fs.createReadStream(full).pipe(res);
-}
-// A file an agent made, opened on the phone. Pages among them run apart from the deck.
-function file(req,res,name){
-  const full=path.resolve(String(name||'').replace(/^~(?=\/)/,home)),inside=[home+'/','/private/tmp/','/tmp/'].some(r=>full.startsWith(r));
-  let real='';try{real=fs.realpathSync(full);}catch{}
-  const hidden=p=>!p.startsWith(UPLOADS+'/')&&p.split('/').some(part=>part.startsWith('.')&&part!=='.worktrees');
-  if(!inside||!real||hidden(full)||hidden(real)||/\/Library\//.test(real)||!fs.statSync(real).isFile())throw new Problem('This file cannot be opened.',{status:404});
-  const size=fs.statSync(real).size,ext=path.extname(real).toLowerCase(),range=String(req.headers.range||'').match(/^bytes=(\d+)-(\d*)$/);
-  const type=TYPES[ext]||(size<4<<20&&!fs.readFileSync(real).subarray(0,4096).includes(0)?'text/plain; charset=utf-8':'application/octet-stream');
-  const from=range?Number(range[1]):0,to=range&&range[2]?Math.min(Number(range[2]),size-1):size-1;
-  if(from>to&&size){res.writeHead(416);return res.end();}
-  res.writeHead(range?206:200,{'content-type':type,'content-length':Math.max(0,to-from+1),'accept-ranges':'bytes','cache-control':'no-store','x-content-type-options':'nosniff','content-security-policy':'sandbox allow-scripts','content-disposition':'inline; filename*=UTF-8\'\''+encodeURIComponent(path.basename(real)),...(range?{'content-range':'bytes '+from+'-'+to+'/'+size}:{})});
-  if(!size)return res.end();fs.createReadStream(real,{start:from,end:to}).pipe(res);
 }
 function limits(value){
   if(!value)return {status:'unknown',windows:[]};
@@ -219,16 +213,21 @@ async function api(req,res,url,guest){
       if(viewer)await viewer.join(res);
       return;
     }
+    case 'models':return reply(res,200,{models:(await models.offered(chats.account(id))).map(({value,label,efforts})=>({value,label,efforts}))});
     case 'saved':return reply(res,200,{chats:await chats.saved(url.searchParams.get('q')||'')});
     case 'accounts':if(url.searchParams.has('fresh'))usage.refresh(true);return reply(res,200,{...accounts(),folders:chats.recentFolders()});
     case 'folders':return reply(res,200,{folders:folders.suggestions(url.searchParams.get('q')||'').slice(0,40).map(f=>({name:f.name.replace(/\/$/,''),path:folders.resolve(f.value.replace(/\/$/,'')),where:f.value.replace(/[^/]+\/$/,'').replace(/\/$/,'')}))});
-    case 'file':return file(req,res,url.searchParams.get('path'));
+    case 'folder':{let value;try{value=files.folder(url.searchParams.get('at'));}catch(error){log(error.message);throw new Problem('This Mac does not let the deck look in this folder.',{status:403});}if(!value)throw new Problem('This folder is gone or cannot be opened here.',{status:404});return reply(res,200,value);}
+    case 'file':if(!files.serve(req,res,url.searchParams.get('path'),url.searchParams.has('save')))throw new Problem('This file is gone or cannot be opened here.',{status:404});return;
+    case 'about':{const value=await files.about(url.searchParams.get('path'));if(!value)throw new Problem('This file is gone or cannot be opened here.',{status:404});return reply(res,200,value);}
+    case 'preview':if(!files.part(req,res,id,verb)){res.writeHead(404);res.end();}return;
     case 'chats':{
       const v=Viewer.of(id);if(!v)throw new Problem('This chat is gone.',{status:404});if(!v.conv)v.locate();
-      if(verb==='older'){const before=url.searchParams.get('before'),at=v.conv?v.conv.items.findIndex(i=>i.id===before):-1;if(at>0)return reply(res,200,{items:v.conv.items.slice(Math.max(0,at-60),at),more:at>60||v.conv.more});const items=v.conv?.older(50)||[];return reply(res,200,{items,more:Boolean(v.conv?.more)});}
+      if(verb==='older'){const before=url.searchParams.get('before'),at=v.conv?v.conv.items.findIndex(i=>i.id===before):-1;if(at>0)return reply(res,200,{items:v.marked(v.conv.items.slice(Math.max(0,at-60),at)),more:at>60||v.conv.more});const items=v.marked(v.conv?.older(50)||[]);return reply(res,200,{items,more:Boolean(v.conv?.more)});}
+      if(verb==='files'){const at=v.conv?.file;return reply(res,200,{files:at?await files.all(new Conversation(at,v.row.tool),v.row.project_path):[]});}
       if(verb==='step'){const s=v.conv?.step(item);if(!s)throw new Problem('This step is gone.',{status:404});return reply(res,200,s);}
       if(verb==='image'){const image=v.conv?.image(item,Number(n)||0);if(!image||!/^image\/(png|jpeg|gif|webp)$/.test(image.type)){res.writeHead(404);return res.end();}res.writeHead(200,{'content-type':image.type,'cache-control':'private, max-age=86400','x-content-type-options':'nosniff'});return res.end(image.data);}
-      if(verb==='screen'){const row=chats.one(id),raw=await chats.capture(row.tmux_session).catch(()=>{throw new Problem('This chat is not running.');});return reply(res,200,{lines:screen.runs(raw).map(l=>l.map(r=>[r.text,r.fg,r.bg,(r.bold?1:0)|(r.dim?2:0)|(r.italic?4:0)|(r.underline?8:0)|(r.inverse?16:0)]))});}
+      if(verb==='screen'){const row=chats.one(id);await fit.fit(row.tmux_session,Number(url.searchParams.get('cols')),Number(url.searchParams.get('rows')),url.searchParams.has('touched')).catch(()=>{});const {cols,raw}=await chats.frame(row.tmux_session).catch(()=>{throw new Problem('This chat is not running.');});return reply(res,200,{cols,lines:screen.plainRuns(raw)});}
     }
   }
   if(req.method==='POST')switch(area){
@@ -258,6 +257,7 @@ async function api(req,res,url,guest){
         case 'dismiss':out=await act.dismiss(id,String(value.mark||''));break;
         case 'stop':out=await act.stop(id);break;
         case 'keys':out=await act.keys(id,value);break;
+        case 'tune':out=await act.tune(id,{model:value.model&&String(value.model),effort:value.effort&&String(value.effort)});break;
         case 'open':out=await act.open(id);break;
         case 'close':out=await act.close(id);break;
         case 'move':out=await act.move(id,String(value.slot||''));break;
@@ -293,9 +293,8 @@ async function address(){
     if(handler?.Proxy!=='http://127.0.0.1:'+PORT)await devices.run(['serve','--bg','--https='+HTTPS,'http://127.0.0.1:'+PORT],20000);
   }catch(error){log('Address: '+error.message);}
 }
-function tidy(){try{for(const f of fs.readdirSync(UPLOADS))if(Date.now()-fs.statSync(UPLOADS+'/'+f).mtimeMs>14*86400000)fs.unlinkSync(UPLOADS+'/'+f);}catch{}}
 process.on('unhandledRejection',error=>log(error?.stack||error));
 // After a restart Tailscale takes a while to come up, so look often until it does.
 async function keepAddress(){await address();setTimeout(keepAddress,me.host?120000:4000);}
-server.listen(PORT,'127.0.0.1',async()=>{void keepAddress();tidy();setInterval(tidy,86400000);void watchHome();});
+server.listen(PORT,'127.0.0.1',async()=>{void keepAddress();void fit.tidy();files.tidy();setInterval(files.tidy,86400000);void watchHome();});
 server.on('error',error=>{log(error.message);process.exit(1);});

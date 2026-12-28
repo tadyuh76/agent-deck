@@ -46,12 +46,18 @@ function resultText(content){
   return (content||[]).map(p=>p.type==='text'?p.text:'').filter(Boolean).join('\n');
 }
 
-// One Claude Code row → {items, results, queue, cut}.
+// What /model and /effort say when they are done → a short note, and the effort from then on.
+function chosen(said){
+  const model=said.match(/^Set model to `?([^`]+?)`?(?= and saved| for this session| with|$)/)?.[1],effort=(said.match(/ with `?(\w+)`? effort/)||said.match(/^Set effort level to (\w+)/))?.[1].toLowerCase()||'';
+  return model||effort?{effort,text:model?'Now on '+model+(effort?', '+effort+' effort':''):'Now at '+effort+' effort'}:null;
+}
+// One Claude Code row → {items, results, queue, effort}.
 function claudeRow(row,where){
   const at=Date.parse(row.timestamp)||0,out={items:[],results:[]};
   if(row.isSidechain)return out;
   if(row.type==='assistant'){
     const blocks=row.message?.content;if(!Array.isArray(blocks))return out;
+    if(row.effort)out.effort=row.effort;
     blocks.forEach((b,n)=>{
       const id=row.uuid+(n?':'+n:'');
       if(b.type==='text'&&b.text?.trim()){
@@ -78,10 +84,14 @@ function claudeRow(row,where){
     if(/^\s*<task-notification>/.test(text)){const s=tag(text,'summary');if(s)out.items.push({id:row.uuid,kind:'note',text:clip(oneLine(s),200),at});return out;}
     if(/<command-name>/.test(text)){
       const name=tag(text,'command-name'),args=tag(text,'command-args');
+      // What came of these says it all.
+      if(/^\/(model|effort)$/.test(name))return out;
       out.items.push({id:row.uuid,kind:'user',text:(name+' '+args).trim(),command:true,at,parent:row.parentUuid});return out;
     }
     if(/^\s*<(local-command-stdout|local-command-stderr)>/.test(text)){
       const said=oneLine((tag(text,'local-command-stdout')||tag(text,'local-command-stderr')).replace(/\x1b\[[0-9;]*m/g,''));
+      const set=chosen(said);if(set){out.effort=set.effort;out.items.push({id:row.uuid,kind:'note',text:set.text,at});return out;}
+      if(/^(Kept model as|Cancelled$)/.test(said))return out;
       if(said)out.items.push({id:row.uuid,kind:'note',text:clip(said,300),at});return out;
     }
     if(/^\s*<bash-input>/.test(text)){out.items.push({id:row.uuid,kind:'user',text:'! '+tag(text,'bash-input'),command:true,at,parent:row.parentUuid});return out;}
@@ -108,6 +118,7 @@ function claudeRow(row,where){
 }
 
 const fromUrl=value=>{const s=String(value||'');try{return s.startsWith('file://')?decodeURIComponent(new URL(s).pathname):s;}catch{return s;}};
+const pictures=item=>(item?.content||[]).filter(c=>c.type==='local_image'&&/\.(png|jpe?g|gif|webp)$/i.test(c.path||'')&&fs.existsSync(c.path)).map(c=>c.path);
 // One Codex row → the same.
 function codexRow(row,where){
   const at=Date.parse(row.timestamp)||0,out={items:[],results:[]},p=row.payload||{};
@@ -120,7 +131,7 @@ function codexRow(row,where){
   if(p.type!=='item_completed')return out;
   const item=p.item||{},text=(item.content||[]).map(c=>c.text||'').join('\n'),tool=(icon,title,detail,more={})=>out.items.push({id,kind:'tool',call:id,icon,title,detail,at,where,done:true,ok:item.status!=='failed',...more});
   switch(item.type){
-    case 'UserMessage':{const said=typed(text),images=(item.content||[]).filter(c=>/image/i.test(c.type||'')).length;if(said||images)out.items.push({id,kind:'user',text:clip(said,40000),at,images:0});break;}
+    case 'UserMessage':{const said=typed(text),shown=pictures(item);if(said||(item.content||[]).some(c=>/image/i.test(c.type||'')))out.items.push({id,kind:'user',text:clip(said,40000),at,where,images:shown.length});break;}
     case 'AgentMessage':if(text.trim())out.items.push({id,kind:'assistant',text:clip(text,80000),at});break;
     case 'CommandExecution':{const c=item.command||[],command=Array.isArray(c)?(c[1]==='-lc'||c[1]==='-c'?c[2]:c.join(' ')):String(c);tool('terminal',clip(oneLine(command),90),clip(command,6000),{size:(item.aggregated_output||'').length,ok:item.status!=='failed'&&!(item.exit_code>0)});break;}
     case 'FileChange':{
@@ -155,7 +166,7 @@ function slim(line){
   parts.push(line.subarray(from));return Buffer.concat(parts);
 }
 class Conversation{
-  constructor(file,tool){this.file=file;this.parse=tool==='codex'?codexRow:claudeRow;this.codex=tool==='codex';this.items=[];this.byId=new Map();this.calls=new Map();this.results=new Map();this.parents=new Map();this.queued=[];this.start=0;this.end=0;this.loaded=false;}
+  constructor(file,tool){this.file=file;this.parse=tool==='codex'?codexRow:claudeRow;this.codex=tool==='codex';this.items=[];this.byId=new Map();this.calls=new Map();this.results=new Map();this.parents=new Map();this.queued=[];this.effort=undefined;this.start=0;this.end=0;this.loaded=false;}
   row(line,offset){
     if(line.length<20)return null;
     if(this.codex){if(!CODEX_KEEP.test(line.subarray(0,260).toString('latin1')))return null;}
@@ -191,6 +202,7 @@ class Conversation{
         }
         for(const [out] of rows){
           if(!out)continue;
+          this.effort??=out.effort;
           for(const r of out.results)this.result(r);
           for(const item of out.items.slice().reverse()){this.settle(item);found.push(item);if(item.kind!=='tool')visible+=1;else visible+=0.25;}
           // Notes about waiting messages only matter while they are new.
@@ -220,6 +232,7 @@ class Conversation{
         let from=0;
         for(let nl;(nl=block.indexOf(10,from))>=0;from=nl+1){
           const out=this.row(block.subarray(from,nl),offset+from);if(!out)continue;
+          if(out.effort!==undefined)this.effort=out.effort;
           for(const r of out.results){const item=this.result(r);if(item)changed.set(item.id,item);}
           for(const item of out.items){
             if(this.byId.has(item.id))continue;
@@ -266,7 +279,12 @@ class Conversation{
   }
   // The nth picture in a message or a step's result, as {type, data}.
   image(id,n){
-    const item=this.byId.get(id);if(!item||this.codex)return null;
+    const item=this.byId.get(id);if(!item)return null;
+    // Codex keeps where a picture was, not the picture.
+    if(this.codex){
+      const file=item.kind==='user'&&item.images?pictures(this.at(item.where).payload?.item)[n]:'';
+      return file?{type:'image/'+path.extname(file).slice(1).toLowerCase().replace('jpg','jpeg'),data:fs.readFileSync(file)}:null;
+    }
     const row=this.at(item.kind==='tool'?item.output:item.where),content=row.message.content;
     const blocks=item.kind==='tool'?(content.find(b=>b.tool_use_id===item.call)?.content||[]):content,image=blocks.filter(b=>b.type==='image')[n];
     return image?.source?.data?{type:image.source.media_type,data:Buffer.from(image.source.data,'base64')}:null;

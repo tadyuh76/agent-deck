@@ -3,7 +3,7 @@ import {useEffect,useState} from 'preact/hooks';
 export class Refused extends Error{status=0;changed=false;}
 export async function call<T=any>(path:string,body?:unknown,type?:string):Promise<T>{
   let r:Response;
-  const signal=AbortSignal.timeout(path==='chats'||path==='photo'||path.endsWith('/move')?90000:25000);
+  const signal=AbortSignal.timeout(path==='chats'||path==='photo'||path.endsWith('/move')||/^about|\/files$/.test(path)?90000:25000);
   try{r=await fetch('/api/'+path,body===undefined?{signal}:{signal,method:'POST',headers:{'x-deck':'1','content-type':type||'application/json'},body:type?body as Blob:JSON.stringify(body)});}
   catch(error){throw new Refused((error as Error).name==='TimeoutError'?'Your Mac is busy. Check the chat before trying again.':'Can’t reach your Mac.');}
   const value=await r.json().catch(()=>({}));

@@ -1,10 +1,12 @@
 import {render} from 'preact';
 import {memo} from 'preact/compat';
 import {useEffect,useMemo,useRef,useState} from 'preact/hooks';
-import {Icon,Logo,Spin,Switch,Toast,ago,failed,folderColor,onImage,toast,until} from './parts';
+import {Icon,Logo,Sheet,Spin,Switch,Toast,ago,failed,folderColor,hold,onImage,until} from './parts';
 import {back,call,go,keep,useFeed,usePlace} from './net';
 import {AccountList,Bar,useAccounts} from './accounts';
-import {Chat,firsts,Grow,PhotoButton,PhotoRow,ScreenView,merge,usePhotos,withPhotos,type ChatData} from './chat';
+import {Browse,FileView} from './file';
+import {Tuner,effortName,useModels,type Choice} from './tune';
+import {Chat,firsts,Grow,Menu,PhotoButton,PhotoRow,ScreenView,merge,usePhotos,withPhotos,type ChatData} from './chat';
 
 type Row={id:string,title:string,account:{slot:string,name:string,provider:string,color:string},tool:string,folder:string,state:string,text:string,by:string,activity:string,at:number,since:number,tab:string};
 type Tab={id:string,name:string,chats:string[],folders:{path:string,name:string}[]};
@@ -35,7 +37,7 @@ const Home=memo(function Home({home,hidden,me,setMe}:{me:any,setMe:(m:any)=>void
   // A chat started in another tab is where the list goes back to.
   useEffect(()=>{const f=()=>setTab(keep.get('tab'));addEventListener('tab',f);return()=>removeEventListener('tab',f);},[]);
   return <div class="page home" inert={hidden}>
-    <header class="bar"><div class="search"><Icon name="search" size={18}/><input type="search" value={q} onInput={e=>setQ((e.target as HTMLInputElement).value)} placeholder="Search chats" aria-label="Search chats" enterkeyhint="search"/>{q&&<button aria-label="Clear" onClick={()=>setQ('')}><Icon name="close" size={16}/></button>}</div><button class="tap" aria-label="Limits and settings" onClick={()=>go('/limits')}><Icon name="limits" size={22}/></button></header>
+    <header class="bar"><div class="search"><Icon name="search" size={18}/><input type="search" value={q} onInput={e=>setQ((e.target as HTMLInputElement).value)} placeholder="Search chats" aria-label="Search chats" enterkeyhint="search"/>{q&&<button aria-label="Clear" onClick={()=>setQ('')}><Icon name="close" size={16}/></button>}</div><button class="tap" aria-label="Files" onClick={()=>go('/files')}><Icon name="files" size={22}/></button><button class="tap" aria-label="Limits and settings" onClick={()=>go('/limits')}><Icon name="limits" size={22}/></button></header>
     {tabs.length>1&&!words.length&&<nav class="tabs" aria-label="Tabs"><button aria-pressed={!picked} onClick={()=>choose('')}>All</button>{tabs.map(t=>{const mine=(home?.chats||[]).filter(c=>c.tab===t.id),needs=mine.some(c=>c.state==='needs'),working=mine.some(c=>c.state==='working');return <button aria-pressed={picked?.id===t.id} onClick={()=>choose(t.id)}>{(needs||working)&&<i class={needs?'needs':'working'}/>}{t.name}</button>;})}</nav>}
     <div class="scroll">
       {!home&&<div class="wait"><Spin/></div>}
@@ -49,20 +51,22 @@ const Home=memo(function Home({home,hidden,me,setMe}:{me:any,setMe:(m:any)=>void
 },(a,b)=>a.hidden&&b.hidden&&a.me===b.me);
 
 const at=(box:HTMLInputElement|null)=>box?.focus();
-function New({tabs}:{tabs:Tab[]}){
+function New({tabs,hash}:{tabs:Tab[],hash:string}){
   const [tab,setTab]=useState(()=>keep.get('tab')),inTab=tabs.find(t=>t.id===tab);
   const [value]=useAccounts(),[text,setText]=useState(()=>keep.get('draft-new')),[folder,setFolder]=useState(()=>keep.get('folder-'+keep.get('tab'))),[slot,setSlot]=useState(''),[busy,setBusy]=useState(false),[q,setQ]=useState<string|null>(null),[found,setFound]=useState<any[]>([]);
   const {photos,add,remove,ready}=usePhotos(),write=(v:string)=>{setText(v);keep.set('draft-new',v);};
   // The tab's own folders come first; the one used there last is picked.
   const near=inTab?.folders||[],folders=[...near,...(value?.folders||[]).filter((f:any)=>!near.some(n=>n.path===f.path))],dir=folder||folders[0]?.path||'',kinds=[...new Set((value?.accounts||[]).map((a:any)=>a.provider))] as string[],[kind,setKind]=useState(()=>keep.get('provider')||'claude'),provider=kinds.includes(kind)?kind:kinds[0],mine=(value?.accounts||[]).filter((a:any)=>a.provider===provider),account=mine.find((a:any)=>a.slot===slot)||mine.find((a:any)=>a.best)||mine[0];
+  const models=useModels(account?.slot),[choice,setChoice]=useState<Choice>({}),chosen=[models?.find(m=>m.value===choice.model)?.label,choice.effort&&effortName(choice.effort)].filter(Boolean).join(' ');
+  useEffect(()=>setChoice({}),[provider]);
   useEffect(()=>{if(q===null)return;const t=setTimeout(()=>call('folders?q='+encodeURIComponent(q)).then(r=>setFound(r.folders),failed),120);return()=>clearTimeout(t);},[q]);
   const start=async()=>{
     if(!account||busy||!ready)return;setBusy(true);
-    try{const said=withPhotos(text,photos),r=await call('chats',{folder:dir,slot:account.slot,text:said,tab:inTab?.id});if(said)firsts.set(r.id,said);keep.set('draft-new','');keep.set('folder-'+(inTab?.id||''),dir);if(keep.get('tab')&&inTab){keep.set('tab',inTab.id);dispatchEvent(new Event('tab'));}keep.set('provider',account.provider);go('/c/'+r.id,true);}catch(e){failed(e);setBusy(false);}
+    try{const said=withPhotos(text,photos),r=await call('chats',{folder:dir,slot:account.slot,text:said,tab:inTab?.id,...choice});if(said)firsts.set(r.id,said);keep.set('draft-new','');keep.set('folder-'+(inTab?.id||''),dir);if(keep.get('tab')&&inTab){keep.set('tab',inTab.id);dispatchEvent(new Event('tab'));}keep.set('provider',account.provider);go('/c/'+r.id,true);}catch(e){failed(e);setBusy(false);}
   };
   const pick=(path:string)=>{setFolder(path);setQ(null);},shown=folders.some((f:any)=>f.path===dir)||!dir?folders:[{path:dir,name:dir.split('/').pop()},...folders];
   return <div class="page new-chat">
-    <header class="bar"><button class="tap" aria-label="Back" onClick={back}><Icon name="back" size={24}/></button><div class="heading"><b>New chat</b></div></header>
+    <header class="bar"><button class="tap" aria-label="Back" onClick={back}><Icon name="back" size={24}/></button><div class="heading"><b>New chat</b></div>{models?.length?<button class="chip model" onClick={()=>go('/new#model')}>{chosen||'Default model'}<Icon name="right" size={14}/></button>:null}</header>
     {tabs.length>1&&<nav class="tabs" aria-label="Tab">{tabs.map(t=><button aria-pressed={t.id===tab} onPointerDown={e=>e.preventDefault()} onClick={()=>{const to=t.id===tab?'':t.id;setTab(to);setFolder(keep.get('folder-'+to));setQ(null);}}>{t.name}</button>)}</nav>}
     {/* The account comes first; the folder is the tab's, and a message is optional. */}
     <div class="scroll">
@@ -71,7 +75,8 @@ function New({tabs}:{tabs:Tab[]}){
         <AccountList provider={provider} chosen={account?.slot} choose={setSlot}/>
       </>}
     </div>
-    <div class="dock">
+    {hash==='model'&&<Sheet title="Model and effort"><Tuner start list={models} model={choice.model} effort={choice.effort} change={setChoice}/></Sheet>}
+    <div class="dock" onMouseDown={hold}>
       <div class="chips" aria-label="Folder">{shown.slice(0,7).map((f:any)=><button class="chip" aria-pressed={f.path===dir} onClick={()=>pick(f.path)}><Icon name="folder" size={15} tone={folderColor(f.name)}/>{f.name}</button>)}<button class="chip" aria-pressed={q!==null} onClick={()=>setQ(q===null?'':null)}><Icon name="search" size={15}/>Other</button></div>
       <PhotoRow photos={photos} remove={remove}/>
       <div class="composer"><PhotoButton add={add}/><Grow value={text} set={write} placeholder="Message (optional)" send={()=>void start()} paste={add}/><button class="primary" disabled={!account||busy||!ready} onClick={start}>{busy?<Spin/>:'Start'}</button></div>
@@ -99,23 +104,41 @@ function Hint({me,setMe}:{me:any,setMe:(m:any)=>void}){
   const yes=async()=>{setBusy(true);try{if(kind==='install'){await install.prompt();install=null;}else{await notify(true,me.pushKey);setMe({...me,push:true});}done();}catch(e){failed(e);}setBusy(false);};
   return <div class="hint"><Icon name={kind==='install'?'phone':'bell'} size={18}/><span class="grow">{kind==='install'?'Add to your home screen':'Get notified'}</span><button class="yes" disabled={busy} onClick={yes}>{busy?<Spin size={14}/>:kind==='install'?'Add':'Turn on'}</button><button class="tap small" aria-label="Not now" onClick={done}><Icon name="close" size={16}/></button></div>;
 }
-function Limits({me,setMe}:{me:any,setMe:(m:any)=>void}){
-  const [value,setValue]=useAccounts(true),[busy,setBusy]=useState(false);
-  const kinds=[...new Set((value?.accounts||[]).map((a:any)=>a.provider))] as string[];
-  const bell=async(on:boolean)=>{setBusy(true);try{await notify(on,me.pushKey);setMe({...me,push:on});}catch(e){failed(e);}setBusy(false);};
-  const auto=async(on:boolean)=>{setValue({...value,autoContinue:on});try{await call('settings',{autoContinue:on});}catch(e){failed(e);setValue({...value,autoContinue:!on});}};
+// What each account has left: the ones to use now first, then when the others come back.
+const NOT:Record<string,string>={'signed-out':'Signed out',mismatch:'Another account is signed in'};
+function Room({w}:{w?:any}){
+  if(!w)return <span class="room-of"/>;
+  return <span class="room-of"><span><b>{w.left}%</b><small>{w.reset&&w.left<100?until(w.reset):''}</small></span><Bar left={w.left}/></span>;
+}
+function Limits({me,setMe,hash}:{me:any,setMe:(m:any)=>void,hash:string}){
+  const [value,setValue]=useAccounts(true),[kind,setKind]=useState(()=>keep.get('limits'));
+  const all:any[]=value?.accounts||[],kinds=[...new Set(all.map(a=>a.provider))] as string[],shown=kinds.includes(kind)?kind:kinds[0];
+  const off=(a:any)=>a.status!=='ready',spent=(a:any)=>!off(a)&&a.room===0,ready=(a:any)=>!off(a)&&!spent(a),returns=(a:any)=>Math.max(0,...a.windows.filter((w:any)=>w.left===0).map((w:any)=>w.reset));
+  const mine=all.filter(a=>a.provider===shown),now=mine.filter(ready).sort((a,b)=>Number(b.best)-Number(a.best)||(b.room??0)-(a.room??0)),later=mine.filter(spent).sort((a,b)=>returns(a)-returns(b)),never=mine.filter(off);
+  const short=(a:any)=>a.windows.find((w:any)=>w.name==='5 hours'),long=(a:any)=>a.windows.filter((w:any)=>w.name!=='5 hours').sort((a:any,b:any)=>a.left-b.left)[0];
+  const month=now.length>0&&now.every(a=>long(a)?.name==='Month'),name=(a:any)=><span class="name"><i class="dot" style={{background:a.color}}/><span>{a.name}</span></span>;
+  const checked=value?.checked?ago(value.checked):'';
   return <div class="page limits">
-    <header class="bar"><button class="tap" aria-label="Back" onClick={back}><Icon name="back" size={24}/></button><div class="heading"><b>Limits</b></div></header>
+    <header class="bar"><button class="tap" aria-label="Back" onClick={back}><Icon name="back" size={24}/></button><div class="heading"><b>Limits</b>{checked&&<small>Checked {checked==='now'?'just now':checked+' ago'}</small>}</div><button class="tap" aria-label="Settings" onClick={()=>go('/limits#settings')}><Icon name="settings" size={21}/></button></header>
+    {kinds.length>1&&<div class="switcher" role="tablist">{kinds.map(k=><button role="tab" aria-selected={k===shown} onClick={()=>{setKind(k);keep.set('limits',k);}}><Logo of={k} size={16}/>{all.find(a=>a.provider===k).kind}<span class="many">{all.filter(a=>a.provider===k&&ready(a)).length}</span></button>)}</div>}
     <div class="scroll">
       {!value&&<div class="wait"><Spin/></div>}
-      {kinds.map(k=>{const mine=value.accounts.filter((a:any)=>a.provider===k);return <section class="accounts"><h3><Logo of={k} size={15}/><span class="grow">{mine[0].kind}</span><span>Left</span></h3>{mine.map((a:any)=><div class="limit"><span class="name"><i class="dot" style={{background:a.color}}/>{a.name}</span>{a.windows.length?<div class="windows">{a.windows.map((w:any)=><div><span>{w.name}</span><Bar left={w.left}/><b>{w.left}%</b><small>{w.reset&&w.left<100?until(w.reset):''}</small></div>)}</div>:<span class="none">{a.status==='unknown'?'Not known yet':'No limits shown'}</span>}</div>)}</section>;})}
-      {value&&<section class="options">
-        <div class="row"><Icon name="swap"/><span class="grow">Continue on another account at a limit</span><Switch on={value.autoContinue} change={auto} label="Continue on another account at a limit"/></div>
-        {canNotify&&<div class="row"><Icon name="bell"/><span class="grow">Notify me when I’m away</span>{busy?<Spin/>:<Switch on={me.push} change={bell} label="Notify me when I’m away"/>}</div>}
-        <button class="row" onClick={async()=>{if(!confirm('Disconnect this phone?'))return;try{await call('unpair',{});dispatchEvent(new Event('unpaired'));}catch(e){failed(e);}}}><Icon name="unlink"/><span class="grow">Disconnect this phone</span></button>
-      </section>}
+      {now.length>0&&<section><h3><span class="grow">Ready</span><span>5 hours left</span><span>{month?'Month left':'Week left'}</span></h3>{now.map(a=><div class="limit" key={a.slot}>{name(a)}<Room w={short(a)}/><Room w={long(a)}/></div>)}</section>}
+      {later.length>0&&<section><h3><span class="grow">Used up</span><span>Back in</span></h3>{later.map(a=><div class="limit" key={a.slot}>{name(a)}<span class="back">{returns(a)?until(returns(a)):''}</span></div>)}</section>}
+      {never.length>0&&<section><h3><span class="grow">Needs a look on the Mac</span></h3>{never.map(a=><div class="limit" key={a.slot}>{name(a)}<span class="why">{NOT[a.status]||'Not checked yet'}</span></div>)}</section>}
     </div>
+    {hash==='settings'&&value&&<Settings me={me} setMe={setMe} value={value} setValue={setValue}/>}
   </div>;
+}
+function Settings({me,setMe,value,setValue}:{me:any,setMe:(m:any)=>void,value:any,setValue:(v:any)=>void}){
+  const [busy,setBusy]=useState(false);
+  const bell=async(on:boolean)=>{setBusy(true);try{await notify(on,me.pushKey);setMe({...me,push:on});}catch(e){failed(e);}setBusy(false);};
+  const auto=async(on:boolean)=>{setValue({...value,autoContinue:on});try{await call('settings',{autoContinue:on});}catch(e){failed(e);setValue({...value,autoContinue:!on});}};
+  return <Sheet title="Settings">
+    <div class="row"><Icon name="swap"/><span class="grow">Continue on another account at a limit</span><Switch on={value.autoContinue} change={auto} label="Continue on another account at a limit"/></div>
+    {canNotify&&<div class="row"><Icon name="bell"/><span class="grow">Notify me when I’m away</span>{busy?<Spin/>:<Switch on={me.push} change={bell} label="Notify me when I’m away"/>}</div>}
+    <button class="row" onClick={async()=>{if(!confirm('Disconnect this phone?'))return;try{await call('unpair',{});dispatchEvent(new Event('unpaired'));}catch(e){failed(e);}}}><Icon name="unlink"/><span class="grow">Disconnect this phone</span></button>
+  </Sheet>;
 }
 
 function Pair({done}:{done:()=>void}){
@@ -150,10 +173,13 @@ function App(){
   return <>
     <Feed chat={chat} setHome={setHome} setData={setData} setOnline={setOnline}/>
     <Home home={home} hidden={place.path!=='/'} me={me} setMe={setMe}/>
-    {place.path==='/new'&&<New tabs={home?.tabs||[]}/>}
-    {place.path==='/limits'&&<Limits me={me} setMe={setMe}/>}
+    {place.path==='/new'&&<New tabs={home?.tabs||[]} hash={place.hash}/>}
+    {/^\/files(\/|$)/.test(place.path)&&<Browse path={place.path}/>}
+    {place.path==='/limits'&&<Limits me={me} setMe={setMe} hash={place.hash}/>}
     {chat&&<Chat key={chat} id={chat} data={data?.id===chat?data:before(chat)} hash={place.hash} known={home?.chats.find((c:Row)=>c.id===chat)}/>}
-    {chat&&screen&&<ScreenView id={chat} title={data?.state?.title||''}/>}
+    {chat&&screen&&<ScreenView id={chat} state={data?.id===chat?data?.state:null} title={data?.state?.title||''}/>}
+    {chat&&place.hash==='menu'&&data?.id===chat&&data.state&&<Menu key={'menu'+chat} id={chat} state={data.state}/>}
+    {place.hash.startsWith('file=')&&<FileView path={place.hash.slice(5)}/>}
     {image&&<button class="viewer" aria-label="Close" onClick={back}><img src={image} alt=""/></button>}
     {!online&&<Away/>}<Toast/>
   </>;

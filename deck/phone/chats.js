@@ -93,8 +93,12 @@ async function captures(names){
   return new Map(names.map((name,i)=>[name,parts[i]||'']));
 }
 const capture=name=>tmux(['capture-pane','-p','-e','-t',target(name)]);
+// The screen with how wide it is.
+async function frame(name){const out=await tmux(['display-message','-p','-t',target(name),'#{pane_width}',';','capture-pane','-p','-e','-t',target(name)]),at=out.indexOf('\n');return {cols:Number(out.slice(0,at)),raw:out.slice(at+1)};}
 
 let states=new Map();
+// Chats whose model menu the phone has open: a menu of its own making is not a question.
+const tuning=new Set();
 // The chats running now.
 async function live(){
   let sessions=[];
@@ -107,7 +111,7 @@ async function live(){
   for(const [name,row] of newest){
     const shot=shots.get(name),seen=shot?screen.read(shot):null,said=(f=>f?peek(f,row.tool):null)(conversation(row).file);await breathe();
     if(row.tool==='codex'&&shot&&!details(row).codex_session_id)void link(row,shot);
-    const asks=seen?.dialog&&!seen.dialog.offer,state=asks?'needs':seen?.working?'working':seen&&!seen.ready&&!said?'starting':'ready';
+    const asks=seen?.dialog&&!seen.dialog.offer&&!tuning.has(row.id),state=asks?'needs':seen?.working?'working':seen&&!seen.ready&&!said?'starting':'ready';
     const old=states.get(row.id),since=old?.state===state?old.since:Date.now();
     next.set(row.id,{state,since,dialog:asks?seen.dialog:null});
     list.push({id:row.id,title:named(row.title,said?.asked),account:person(row.account),tool:row.tool,folder:folderName(row.project_path),state,
@@ -159,4 +163,4 @@ function recentFolders(limit=10){
 }
 // A title no other chat in the folder has.
 function freeTitle(folder,base){const used=new Set(rows('select title from instances where project_path=?',folder).map(r=>r.title));let title=base;for(let n=2;used.has(title);n++)title=base+' ('+n+')';return title;}
-module.exports={place,tabOf,freeTitle,tmux,target,capture,one,conversation,person,account,folderName,named,tabs,live,stateOf,saved,forget,recentFolders,brief};
+module.exports={tuning,place,tabOf,freeTitle,tmux,target,capture,frame,one,conversation,person,account,folderName,named,tabs,live,stateOf,saved,forget,recentFolders,brief};

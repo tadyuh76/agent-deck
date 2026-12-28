@@ -163,4 +163,5 @@ async function main(){
   }
   if(asking.length){say('\n'+summary.map(line=>'  '+line+'\n').join(''));terminal.input.destroy();}
 }
-main().catch(error=>{console.error(error.message);process.exit(1);});
+module.exports={kinds,effortNames};
+if(require.main===module)main().catch(error=>{console.error(error.message);process.exit(1);});

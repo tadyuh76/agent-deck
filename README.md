@@ -113,6 +113,9 @@ Your whole deck in a small app on your phone, over [Tailscale](https://tailscale
 
 - **Everything a panel does:** read a chat as it works, reply, send photos, answer its questions, stop it, move it to another account, or start a new one.
 - **Told when it matters:** while you are away from the Mac, a notification says when a chat needs you or has finished.
+- **Model and effort:** tap a chat's title to change either for that chat only, or pick both when you start one.
+- **Terminal:** it takes your phone's size while you use it there, and the Mac's again when you type on the Mac.
+- **Files:** look through Desktop and Downloads and save a copy. Nothing can be changed from the phone, and hidden files, keys and password files are not shown.
 - **Only your phone gets in:** nothing is opened to the internet. It takes your Tailscale account, that phone, and a code that works once.
 - **Your Mac has to be awake:** chats run on it, so they pause while it sleeps. See [Keep the Mac awake](#keep-the-mac-awake).
 
