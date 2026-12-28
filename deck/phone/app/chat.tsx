@@ -1,13 +1,13 @@
 // One chat: what was said and done, its questions, and writing to it.
 import {memo} from 'preact/compat';
 import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'preact/hooks';
-import {Diff,Icon,Logo,Sheet,Spin,Text,ago,copy,diffHtml,failed,fileUrl,hold,openFile,toast,tones,viewImage} from './parts';
+import {Diff,Icon,Logo,Sheet,Spin,Text,ago,copy,diffHtml,failed,fileUrl,hold,openFile,type Ref,toast,tones,viewImage} from './parts';
 import {back,call,go,keep} from './net';
 import {AccountList} from './accounts';
 import {Tuner,effortName,find,modelName,useModels,type Choice} from './tune';
 import {Docs,FileList,type Doc} from './file';
 
-export type Item={id:string,kind:string,text?:string,at?:number,icon?:string,title?:string,detail?:string,done?:boolean,ok?:boolean,added?:number,removed?:number,images?:number,questions?:any[],answers?:{question:string,answer:string}[],plan?:string,tone?:string,command?:boolean,files?:Doc[]};
+export type Item={id:string,kind:string,text?:string,at?:number,icon?:string,title?:string,detail?:string,done?:boolean,ok?:boolean,added?:number,removed?:number,images?:number,questions?:any[],answers?:{question:string,answer:string}[],plan?:string,tone?:string,command?:boolean,files?:Doc[],refs?:Record<string,Ref>};
 export type ChatData={id:string,items:Item[],more:boolean,state:any,gone?:boolean};
 export function merge(old:ChatData|null,news:any):ChatData{
   if(news.gone)return {id:news.id,items:[],more:false,state:null,gone:true};
@@ -23,17 +23,17 @@ function Said({item,chat}:{item:Item,chat:string}){
   const photos=[...(item.text||'').matchAll(PHOTO)].map(m=>m[1]),text=(item.text||'').replace(PHOTO,'').replace(/^Look at this:\s*$/,'').trim();
   const [open,setOpen]=useState(false),long=text.length>900||text.split('\n').length>14;
   return <div class="said">
-    {(photos.length>0||Boolean(item.images))&&<div class="photos">{photos.map(p=>/\.pdf$/.test(p)?<button class="pdf" onClick={()=>openFile(p)}><Icon name="file"/>PDF</button>:<img loading="lazy" src={fileUrl(p)} onClick={()=>viewImage(fileUrl(p))} alt="Photo"/>)}{!photos.length&&Array.from({length:item.images||0},(_,n)=><img loading="lazy" src={`/api/chats/${chat}/image/${encodeURIComponent(item.id)}/${n}`} onClick={e=>viewImage((e.target as HTMLImageElement).src)} alt="Photo"/>)}</div>}
+    {(photos.length>0||Boolean(item.images))&&<div class="photos">{photos.map(p=>/\.pdf$/.test(p)?<button class="pdf" onClick={()=>openFile({path:p})}><Icon name="file"/>PDF</button>:<img loading="lazy" src={fileUrl({path:p})} onClick={()=>viewImage(fileUrl({path:p}))} alt="Photo"/>)}{!photos.length&&Array.from({length:item.images||0},(_,n)=><img loading="lazy" src={`/api/chats/${chat}/image/${encodeURIComponent(item.id)}/${n}`} onClick={e=>viewImage((e.target as HTMLImageElement).src)} alt="Photo"/>)}</div>}
     {text&&<div class={'bubble'+(item.command?' command':'')+(long&&!open?' cut':'')}>{text}</div>}
     {long&&<button class="link" onClick={()=>setOpen(!open)}>{open?'Less':'More'}</button>}
     {item.files&&<Docs files={item.files}/>}
   </div>;
 }
-function Plan({text}:{text:string}){const [open,setOpen]=useState(false);return <div class="plan"><div class={open?'':'cut'}><Text>{text}</Text></div><button class="link" onClick={()=>setOpen(!open)}>{open?'Less':'Whole plan'}</button></div>;}
+function Plan({text,refs}:{text:string,refs?:Record<string,Ref>}){const [open,setOpen]=useState(false);return <div class="plan"><div class={open?'':'cut'}><Text refs={refs}>{text}</Text></div><button class="link" onClick={()=>setOpen(!open)}>{open?'Less':'Whole plan'}</button></div>;}
 const One=memo(function One({item,chat}:{item:Item,chat:string}){
   if(item.kind==='user')return <Said item={item} chat={chat}/>;
-  if(item.kind==='assistant')return item.files?<div><Text>{item.text||''}</Text><Docs files={item.files}/></div>:<Text>{item.text||''}</Text>;
-  if(item.plan)return item.done?<Plan text={item.plan}/>:null;
+  if(item.kind==='assistant')return item.files?<div><Text refs={item.refs}>{item.text||''}</Text><Docs files={item.files}/></div>:<Text refs={item.refs}>{item.text||''}</Text>;
+  if(item.plan)return item.done?<Plan text={item.plan} refs={item.refs}/>:null;
   if(item.answers)return <div class="answers">{item.answers.map(a=><div><span>{a.question}</span><b>{a.answer}</b></div>)}</div>;
   return <div class={'note'+(item.tone==='error'?' error':'')}>{item.text}</div>;
 });
@@ -60,6 +60,7 @@ function StepSheet({chat,item}:{chat:string,item?:Item}){
   if(!item)return null;
   return <Sheet tall title={<span class="with-icon"><Icon name={item.icon||'tool'} size={17} tone={tones[item.icon||'tool']}/>{item.title}</span>}>
     {!value?<div class="wait"><Spin/></div>:<>
+      {value.files?.length>0&&<Docs files={value.files}/>}
       {value.diff?<Diff text={value.diff}/>:value.input&&<Block text={value.input} wrap/>}
       {value.images>0&&<div class="shots">{Array.from({length:value.images},(_,n)=>{const url=`/api/chats/${chat}/image/${encodeURIComponent(item.id)}/${n}`;return <img src={url} onClick={()=>viewImage(url)} alt="Result"/>;})}</div>}
       {value.output&&<Block text={value.output}/>}

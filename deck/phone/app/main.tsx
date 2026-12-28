@@ -179,7 +179,7 @@ function App(){
     {chat&&<Chat key={chat} id={chat} data={data?.id===chat?data:before(chat)} hash={place.hash} known={home?.chats.find((c:Row)=>c.id===chat)}/>}
     {chat&&screen&&<ScreenView id={chat} state={data?.id===chat?data?.state:null} title={data?.state?.title||''}/>}
     {chat&&place.hash==='menu'&&data?.id===chat&&data.state&&<Menu key={'menu'+chat} id={chat} state={data.state}/>}
-    {place.hash.startsWith('file=')&&<FileView path={place.hash.slice(5)}/>}
+    {place.hash.startsWith('file=')&&<FileView key={place.hash} at={place.hash.slice(5)}/>}
     {image&&<button class="viewer" aria-label="Close" onClick={back}><img src={image} alt=""/></button>}
     {!online&&<Away/>}<Toast/>
   </>;

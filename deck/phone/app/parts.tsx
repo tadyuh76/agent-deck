@@ -50,18 +50,19 @@ export function Toast(){
 export function Switch({on,change,label}:{on:boolean,change:(v:boolean)=>void,label:string}){return <button class="switch" role="switch" aria-checked={on} aria-label={label} onClick={()=>change(!on)}><i/></button>;}
 
 // ---- Formatted text
-const PATH=/^(~|\/Users\/[^/]+|\/private\/tmp|\/tmp)\/[^\n]*[^/\s]\.[A-Za-z0-9]{1,8}$/;
 const LOCAL=/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|[a-z0-9-]+\.localhost)(:\d+)?(\/|$|\?|#)/i;
+const ELSEWHERE=/^(https?|mailto|tel|data|blob):/i;
 const esc=(t:string)=>t.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]!));
-export const fileUrl=(path:string)=>'/api/file?path='+encodeURIComponent(path.replace(/^file:\/\//,''));
+// A file on the Mac as it was offered: only with its key does it open. A folder is one to look through.
+export type Ref={path?:string,key?:string,line?:number,folder?:string};
+export const fileUrl=(f:Ref)=>'/api/file?path='+encodeURIComponent(f.path||'')+'&key='+encodeURIComponent(f.key||'');
 const marked=new Marked({gfm:true,breaks:true,renderer:{
   code({text,lang}){return `<div class="code"><button class="copy" data-copy aria-label="Copy">${`<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">${icons.copy}</svg>`}</button><pre><code>${/^diff$/i.test(lang||'')?diffHtml(text):esc(text)}</code></pre></div>`;},
-  codespan({text}){const plain=text.replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'");return PATH.test(plain)?`<a data-file="${esc(plain)}" href="${esc(fileUrl(plain))}"><code>${esc(plain)}</code></a>`:LOCAL.test(plain)?`<a href="${esc(plain)}"><code>${esc(plain)}</code></a>`:`<code>${esc(plain)}</code>`;},
-  link({href,tokens}){const inner=this.parser.parseInline(tokens);return /^(file:\/\/|~\/|\/)/.test(href)?`<a data-file="${esc(decode(href.replace(/^file:\/\//,'').replace(/:\d+$/,'')))}" href="#">${inner}</a>`:`<a href="${esc(href)}">${inner}</a>`;},
-  image({href,text}){return `<img loading="lazy" alt="${esc(text||'')}" src="${esc(/^(file:\/\/|~\/|\/)/.test(href)?fileUrl(decode(href)):href)}">`;},
+  codespan({text}){const plain=text.replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'");return LOCAL.test(plain)?`<a href="${esc(plain)}"><code>${esc(plain)}</code></a>`:`<code>${esc(plain)}</code>`;},
+  link({href,tokens}){const inner=this.parser.parseInline(tokens);return ELSEWHERE.test(href)?`<a href="${esc(href)}">${inner}</a>`:`<a data-said="${esc(href)}">${inner}</a>`;},
+  image({href,text}){return ELSEWHERE.test(href)?`<img loading="lazy" alt="${esc(text||'')}" src="${esc(href)}">`:`<img loading="lazy" alt="${esc(text||'')}" data-said="${esc(href)}">`;},
   html({text}){return esc(text);}
 }});
-const decode=(t:string)=>{try{return decodeURI(t);}catch{return t;}};
 export function diffHtml(text:string){return text.split('\n').map(l=>/^\+(?!\+\+)/.test(l)?`<ins>${esc(l.slice(1))||' '}</ins>`:/^-(?!--)/.test(l)?`<del>${esc(l.slice(1))||' '}</del>`:`<span>${esc(l.replace(/^ /,''))||' '}</span>`).join('');}
 const made=new Map<string,string>();
 function html(text:string){
@@ -72,20 +73,45 @@ function html(text:string){
   }
   return out;
 }
-export function Text({children}:{children:string}){const inner=useMemo(()=>html(children),[children]);return <div class="md" onClick={press} dangerouslySetInnerHTML={{__html:inner}}/>;}
+// Makes every path the Mac found in a message open that file, wherever in the text it stands.
+const linked=new Map<string,string>();
+const asData=(f:Ref)=>f.folder?'folder:'+f.folder:[f.key,f.line||'',f.path].join(':');
+function link(source:string,refs?:Record<string,Ref>){
+  const id=source+'\0'+JSON.stringify(refs||0),had=linked.get(id);if(had!==undefined)return had;
+  const box=document.createElement('template');box.innerHTML=source;const root=box.content;
+  const of=(said:string)=>{for(const s of [said,said.replace(/^file:\/\//,'')]){if(refs?.[s])return refs[s];try{if(refs?.[decodeURI(s)])return refs[decodeURI(s)];}catch{}}return undefined;};
+  for(const e of root.querySelectorAll<HTMLElement>('[data-said]')){
+    const f=of(e.dataset.said!);delete e.dataset.said;
+    if(e instanceof HTMLImageElement){if(f?.path)e.setAttribute('src',fileUrl(f));else e.replaceWith(e.alt);}
+    else if(f){e.dataset.file=asData(f);e.setAttribute('href','#');}else e.replaceWith(...e.childNodes);
+  }
+  const names=Object.keys(refs||{}).sort((a,b)=>b.length-a.length);
+  if(names.length){
+    const any=new RegExp('(?<![\\p{L}\\p{N}_./~-])(?:'+names.map(n=>n.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|')+')(?![\\p{L}\\p{N}_/-]|\\.[\\p{L}\\p{N}])','gu'),walk=document.createTreeWalker(root,NodeFilter.SHOW_TEXT),nodes:globalThis.Text[]=[];
+    while(walk.nextNode()){const n=walk.currentNode as globalThis.Text;if(!n.parentElement?.closest('a,button'))nodes.push(n);}
+    for(const n of nodes){
+      let past=0;const out:(string|Node)[]=[];
+      for(const m of n.data.matchAll(any)){out.push(n.data.slice(past,m.index));const a=document.createElement('a');a.href='#';a.dataset.file=asData(refs![m[0]]);a.textContent=m[0];out.push(a);past=m.index!+m[0].length;}
+      if(past)n.replaceWith(...out,n.data.slice(past));
+    }
+  }
+  const out=box.innerHTML;if(linked.size>600)linked.clear();linked.set(id,out);return out;
+}
+export function Text({children,refs}:{children:string,refs?:Record<string,Ref>}){const inner=useMemo(()=>link(html(children),refs),[children,JSON.stringify(refs||0)]);return <div class="md" onClick={press} dangerouslySetInnerHTML={{__html:inner}}/>;}
 export const Diff=({text}:{text:string})=><pre class="diff" dangerouslySetInnerHTML={{__html:diffHtml(text)}}/>;
 export async function copy(text:string){try{await navigator.clipboard.writeText(text);toast('Copied');}catch{toast('Could not copy.');}}
 let showImage:(url:string)=>void=()=>{};
 export const onImage=(f:(url:string)=>void)=>{showImage=f;};
 export const viewImage=(url:string)=>showImage(url);
-export function openFile(path:string){go(location.pathname+'#file='+encodeURIComponent(path));}
+const open=(at:string)=>at.startsWith('folder:')?go('/files/'+at.slice(7).split('/').map(encodeURIComponent).join('/')):go(location.pathname+'#file='+encodeURIComponent(at));
+export const openFile=(f:Ref)=>open(asData(f));
 // Links in a message: files on the Mac, pages served on the Mac, or the web.
 function press(e:MouseEvent){
   const el=e.target as HTMLElement,button=el.closest('[data-copy]');
   if(button){void copy(button.parentElement!.querySelector('code')!.textContent||'');return;}
   if(el instanceof HTMLImageElement){showImage(el.src);return;}
   const link=el.closest('a');if(!link)return;e.preventDefault();
-  if(link.dataset.file){openFile(link.dataset.file);return;}
+  if(link.dataset.file){open(link.dataset.file);return;}
   const url=link.getAttribute('href')||'';
   if(LOCAL.test(url)){const tab=window.open('about:blank','_blank');call('link',{url}).then(r=>{if(tab){tab.opener=null;tab.location.href=r.url;}else location.href=r.url;}).catch(error=>{tab?.close();failed(error);});}
   else if(/^(https?|mailto|tel):/i.test(url))window.open(url,'_blank','noopener');

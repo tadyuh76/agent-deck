@@ -218,14 +218,14 @@ async function api(req,res,url,guest){
     case 'accounts':if(url.searchParams.has('fresh'))usage.refresh(true);return reply(res,200,{...accounts(),folders:chats.recentFolders()});
     case 'folders':return reply(res,200,{folders:folders.suggestions(url.searchParams.get('q')||'').slice(0,40).map(f=>({name:f.name.replace(/\/$/,''),path:folders.resolve(f.value.replace(/\/$/,'')),where:f.value.replace(/[^/]+\/$/,'').replace(/\/$/,'')}))});
     case 'folder':{let value;try{value=files.folder(url.searchParams.get('at'));}catch(error){log(error.message);throw new Problem('This Mac does not let the deck look in this folder.',{status:403});}if(!value)throw new Problem('This folder is gone or cannot be opened here.',{status:404});return reply(res,200,value);}
-    case 'file':if(!files.serve(req,res,url.searchParams.get('path'),url.searchParams.has('save')))throw new Problem('This file is gone or cannot be opened here.',{status:404});return;
-    case 'about':{const value=await files.about(url.searchParams.get('path'));if(!value)throw new Problem('This file is gone or cannot be opened here.',{status:404});return reply(res,200,value);}
+    case 'file':if(!files.serve(req,res,url.searchParams.get('path'),url.searchParams.get('key'),url.searchParams.has('save')))throw new Problem('This file is gone or cannot be opened here.',{status:404});return;
+    case 'about':{const value=await files.about(url.searchParams.get('path'),url.searchParams.get('key'));if(!value)throw new Problem('This file is gone or cannot be opened here.',{status:404});return reply(res,200,value);}
     case 'preview':if(!files.part(req,res,id,verb)){res.writeHead(404);res.end();}return;
     case 'chats':{
       const v=Viewer.of(id);if(!v)throw new Problem('This chat is gone.',{status:404});if(!v.conv)v.locate();
       if(verb==='older'){const before=url.searchParams.get('before'),at=v.conv?v.conv.items.findIndex(i=>i.id===before):-1;if(at>0)return reply(res,200,{items:v.marked(v.conv.items.slice(Math.max(0,at-60),at)),more:at>60||v.conv.more});const items=v.marked(v.conv?.older(50)||[]);return reply(res,200,{items,more:Boolean(v.conv?.more)});}
       if(verb==='files'){const at=v.conv?.file;return reply(res,200,{files:at?await files.all(new Conversation(at,v.row.tool),v.row.project_path):[]});}
-      if(verb==='step'){const s=v.conv?.step(item);if(!s)throw new Problem('This step is gone.',{status:404});return reply(res,200,s);}
+      if(verb==='step'){const s=v.conv?.step(item);if(!s)throw new Problem('This step is gone.',{status:404});return reply(res,200,{...s,files:files.used(v.conv.byId.get(item),v.row.project_path,v.places)});}
       if(verb==='image'){const image=v.conv?.image(item,Number(n)||0);if(!image||!/^image\/(png|jpeg|gif|webp)$/.test(image.type)){res.writeHead(404);return res.end();}res.writeHead(200,{'content-type':image.type,'cache-control':'private, max-age=86400','x-content-type-options':'nosniff'});return res.end(image.data);}
       if(verb==='screen'){const row=chats.one(id);await fit.fit(row.tmux_session,Number(url.searchParams.get('cols')),Number(url.searchParams.get('rows')),url.searchParams.has('touched')).catch(()=>{});const {cols,raw}=await chats.frame(row.tmux_session).catch(()=>{throw new Problem('This chat is not running.');});return reply(res,200,{cols,lines:screen.plainRuns(raw)});}
     }
