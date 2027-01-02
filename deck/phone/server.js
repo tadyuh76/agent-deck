@@ -8,7 +8,7 @@ const usage=require(deck+'/account-usage'),registry=require(deck+'/account-regis
 const {choices}=require(deck+'/continuation');
 const devices=require('./devices'),push=require('./push'),chats=require('./chats'),act=require('./act'),screen=require('./screen'),fit=require('./fit'),models=require('./models'),links=require('./links'),files=require('./files');
 const {Conversation}=require('./transcript'),{Problem}=act;
-const {PORT,HTTPS}=require('./service'),DIST=__dirname+'/dist',{UPLOADS}=files;
+const {PORT,HTTPS}=require('./service'),DIST=__dirname+'/dist';
 const log=text=>fs.appendFileSync(logFile,new Date().toISOString()+' Phone: '+String(text).replace(/\s+/g,' ').trim()+'\n');
 let me={};
 
@@ -231,13 +231,9 @@ async function api(req,res,url,guest){
     }
   }
   if(req.method==='POST')switch(area){
-    case 'photo':{
-      const type=String(req.headers['content-type']||''),ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif','application/pdf':'pdf'}[type];
-      if(!ext)throw new Problem('Send a photo or a PDF.');
-      const bytes=await body(req,30<<20);fs.mkdirSync(UPLOADS,{recursive:true,mode:0o700});
-      const name=UPLOADS+'/'+new Date().toISOString().slice(0,19).replace(/[-:]/g,'').replace('T','-')+'-'+crypto.randomBytes(2).toString('hex')+'.'+ext;
-      fs.writeFileSync(name,bytes,{mode:0o600});return reply(res,200,{path:name});
-    }
+    case 'upload':
+      try{return reply(res,200,{path:await files.receive(req,url.searchParams.get('name'))});}
+      catch(error){if(/ENOSPC/.test(error.code||error.message))throw new Problem('Your Mac has no room for this file.');if(req.destroyed||/PREMATURE|ECONNRESET/.test(error.code))throw new Problem('The file did not arrive. Try again.');throw error;}
     case 'push':{
       const {subscription}=await json(req);
       if(subscription&&!/^https:\/\//.test(subscription.endpoint||''))throw new Problem('Could not turn on notifications.');
@@ -296,5 +292,7 @@ async function address(){
 process.on('unhandledRejection',error=>log(error?.stack||error));
 // After a restart Tailscale takes a while to come up, so look often until it does.
 async function keepAddress(){await address();setTimeout(keepAddress,me.host?120000:4000);}
+// A big file over a slow network can take long to arrive.
+server.requestTimeout=0;
 server.listen(PORT,'127.0.0.1',async()=>{void keepAddress();void fit.tidy();files.tidy();setInterval(files.tidy,86400000);void watchHome();});
 server.on('error',error=>{log(error.message);process.exit(1);});

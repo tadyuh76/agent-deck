@@ -1,0 +1,13 @@
+{
+  "pdf": "pdf",
+  "sheet": "xlsx xls xlsm csv tsv numbers ods",
+  "doc": "docx doc rtf odt pages",
+  "slides": "pptx ppt odp",
+  "image": "png jpg jpeg gif webp svg",
+  "video": "mp4 mov webm m4v",
+  "audio": "mp3 wav m4a",
+  "archive": "zip 7z rar tar gz apk dmg",
+  "page": "html htm",
+  "text": "md txt log",
+  "code": "js mjs cjs ts mts tsx jsx py sh zsh bash css scss less json jsonl yaml yml toml xml sql swift kt java go rs rb php c h cc cpp hpp m mm dart gradle plist ini cfg conf svelte vue astro ipynb lua ps1 lock patch diff srt vtt tex prisma graphql proto"
+}

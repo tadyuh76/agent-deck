@@ -3,12 +3,26 @@ import {useEffect,useState} from 'preact/hooks';
 export class Refused extends Error{status=0;changed=false;}
 export async function call<T=any>(path:string,body?:unknown,type?:string):Promise<T>{
   let r:Response;
-  const signal=AbortSignal.timeout(path==='chats'||path==='photo'||path.endsWith('/move')||/^about|\/files$/.test(path)?90000:25000);
+  const signal=AbortSignal.timeout(path==='chats'||path.endsWith('/move')||/^about|\/files$/.test(path)?90000:25000);
   try{r=await fetch('/api/'+path,body===undefined?{signal}:{signal,method:'POST',headers:{'x-deck':'1','content-type':type||'application/json'},body:type?body as Blob:JSON.stringify(body)});}
   catch(error){throw new Refused((error as Error).name==='TimeoutError'?'Your Mac is busy. Check the chat before trying again.':'Can’t reach your Mac.');}
   const value=await r.json().catch(()=>({}));
   if(!r.ok){const e=new Refused(value.error||'Something went wrong. Try again.');e.status=r.status;e.changed=Boolean(value.changed);if(r.status===401)dispatchEvent(new Event('unpaired'));throw e;}
   return value;
+}
+// Sends a file to the Mac, telling how much of it is there. It gives up only when nothing moves for a minute.
+export function upload(file:Blob,name:string,moved:(part:number)=>void,stop:AbortSignal):Promise<{path:string}>{
+  return new Promise((resolve,reject)=>{
+    const x=new XMLHttpRequest();let timer=0;
+    const wait=()=>{clearTimeout(timer);timer=window.setTimeout(()=>x.abort(),60000);},fail=(text:string)=>{clearTimeout(timer);reject(new Refused(text));};
+    x.upload.onprogress=e=>{wait();if(e.total)moved(e.loaded/e.total);};
+    x.onload=()=>{clearTimeout(timer);let value:any={};try{value=JSON.parse(x.responseText);}catch{}if(x.status===200&&value.path)return resolve(value);if(x.status===401)dispatchEvent(new Event('unpaired'));fail(value.error||'Something went wrong. Try again.');};
+    // A file kept in the cloud, or moved since it was picked, cannot always be read.
+    x.onerror=()=>{file.slice(0,1).arrayBuffer().then(()=>fail('Can’t reach your Mac.'),()=>fail('This file can’t be read on your phone.'));};
+    x.onabort=()=>fail('Can’t reach your Mac.');
+    stop.addEventListener('abort',()=>x.abort());
+    x.open('POST','/api/upload?name='+encodeURIComponent(name));x.setRequestHeader('x-deck','1');x.setRequestHeader('content-type','application/octet-stream');wait();x.send(file);
+  });
 }
 // ---- Places
 const moved=new Set<()=>void>();

@@ -1,5 +1,5 @@
 // Keeps the app's shell on the phone, and shows what the Mac has to say.
-const CACHE='deck-a36bfd28c2',FILES=["/","/a/main-8x2e1cw4.js","/a/style-3853c637.css","/a/inter-latin.woff2","/a/inter-latin-ext.woff2","/a/inter-vietnamese.woff2","/icon-192.png"];
+const CACHE='deck-2ae449532f',FILES=["/","/a/main-0amcynhm.js","/a/style-6b1af28a.css","/a/inter-latin.woff2","/a/inter-latin-ext.woff2","/a/inter-vietnamese.woff2","/icon-192.png"];
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(FILES)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(all=>Promise.all(all.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{

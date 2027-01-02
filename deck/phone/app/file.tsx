@@ -2,14 +2,18 @@
 import {useEffect,useRef,useState} from 'preact/hooks';
 import {Icon,Sheet,Spin,Text,ago,failed,fileUrl,openFile,type Ref} from './parts';
 import {back,call,go,keep} from './net';
+import kinds from '../kinds.json';
 
-export type Doc={path:string,key:string,name:string,kind:string,size:number,at?:number};
+export type Doc={path:string,key?:string,name:string,kind:string,size?:number,at?:number};
+const kindOf=(name:string)=>{const end=name.match(/\.(\w+)$/)?.[1].toLowerCase()||'';return Object.entries(kinds).find(([,all])=>all.split(' ').includes(end))?.[0]||'other';};
+// A file sent from the phone, known by its path alone.
+export const sent=(path:string):Doc=>{const name=path.split('/').pop()!;return {path,name,kind:kindOf(name)};};
 const ICONS:Record<string,[string,string]>={pdf:['pdf','var(--bad)'],sheet:['sheet','var(--c2)'],doc:['doc','var(--c1)'],slides:['slides','var(--c6)'],image:['image','var(--c5)'],video:['video','var(--c4)'],audio:['audio','var(--c4)'],archive:['archive','var(--c3)'],page:['globe','var(--c5)']};
 const weight=(n:number)=>n<1000?n+' B':n<1e6?Math.round(n/1e3)+' KB':n<1e9?(n/1e6).toFixed(n<1e7?1:0)+' MB':(n/1e9).toFixed(1)+' GB';
-const about=(f:{name:string,size:number})=>(f.name.match(/\.(\w+)$/)?.[1].toUpperCase()||'File')+', '+weight(f.size);
+const about=(f:{name:string,size?:number})=>(f.name.match(/\.(\w+)$/)?.[1].toUpperCase()||'File')+(f.size===undefined?'':', '+weight(f.size));
+export function FileIcon({kind}:{kind:string}){const [icon,tone]=ICONS[kind]||['file','var(--c7)'];return <Icon name={icon} size={24} tone={tone}/>;}
 function Card({f,where}:{f:Doc,where?:boolean}){
-  const [icon,tone]=ICONS[f.kind]||['file','var(--c7)'];
-  return <button class="doc" onClick={()=>openFile(f)}><Icon name={icon} size={24} tone={tone}/><span class="grow"><b>{f.name}</b><small>{about(f)}{where&&', '+f.path.split('/').at(-2)}</small></span>{f.at?<time>{ago(f.at)}</time>:null}</button>;
+  return <button class="doc" onClick={()=>openFile(f)}><FileIcon kind={f.kind}/><span class="grow"><b>{f.name}</b><small>{about(f)}{where&&', '+f.path.split('/').at(-2)}</small></span>{f.at?<time>{ago(f.at)}</time>:null}</button>;
 }
 export function Docs({files}:{files:Doc[]}){
   const [open,setOpen]=useState(false),shown=open||files.length<5?files:files.slice(0,3);
@@ -38,8 +42,7 @@ export function Browse({path}:{path:string}){
     {top&&<div class="switcher places" role="tablist">{PLACES.map(p=><button role="tab" aria-selected={p===at} onClick={()=>{keep.set('place',p);go(way(p),true);}}>{p}</button>)}</div>}
     <div class="scroll entries" key={at}>
       {problem?<div class="empty">{problem}</div>:!value?<div class="wait"><Spin/></div>:!value.items.length&&<div class="empty">Nothing here.</div>}
-      {!problem&&value?.items.map(f=>{const [icon,tone]=f.folder?['folder','var(--c5)']:ICONS[f.kind]||['file','var(--c7)'];
-        return <button class="row entry" key={f.name} onClick={()=>f.folder?go(way(at+'/'+f.name)):openFile(f)}><Icon name={icon} size={24} tone={tone}/><span class="grow"><b>{f.name}</b><small>{f.folder?f.count+(f.count===1?' item':' items'):about(f)}</small></span><time>{ago(f.at!)}</time></button>;})}
+      {!problem&&value?.items.map(f=><button class="row entry" key={f.name} onClick={()=>f.folder?go(way(at+'/'+f.name)):openFile(f)}>{f.folder?<Icon name="folder" size={24} tone="var(--c5)"/>:<FileIcon kind={f.kind}/>}<span class="grow"><b>{f.name}</b><small>{f.folder?f.count+(f.count===1?' item':' items'):about(f)}</small></span><time>{ago(f.at!)}</time></button>)}
       {!problem&&value&&value.kept>0&&<p class="kept">{value.kept} private {value.kept===1?'file':'files'} not shown</p>}
     </div>
   </div>;

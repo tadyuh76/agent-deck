@@ -1,7 +1,7 @@
 // The files a chat talks about, and showing them on the phone.
-const fs=require('fs'),path=require('path'),os=require('os'),cp=require('child_process'),crypto=require('crypto');
+const fs=require('fs'),path=require('path'),os=require('os'),cp=require('child_process'),crypto=require('crypto'),{pipeline}=require('stream/promises');
 const home=os.homedir(),data=home+'/.local/share/agent-deck-phone',UPLOADS=data+'/photos',PREVIEWS=data+'/previews';
-const KINDS={pdf:'pdf',sheet:'xlsx xls xlsm csv tsv numbers ods',doc:'docx doc rtf odt pages',slides:'pptx ppt odp',image:'png jpg jpeg gif webp svg',video:'mp4 mov webm m4v',audio:'mp3 wav m4a',archive:'zip 7z rar tar gz apk dmg',page:'html htm',text:'md txt log',code:'js mjs cjs ts mts tsx jsx py sh zsh bash css scss less json jsonl yaml yml toml xml sql swift kt java go rs rb php c h cc cpp hpp m mm dart gradle plist ini cfg conf svelte vue astro ipynb lua ps1 lock patch diff srt vtt tex prisma graphql proto'};
+const KINDS=require('./kinds.json');
 const kindOf=Object.fromEntries(Object.entries(KINDS).flatMap(([kind,all])=>all.split(' ').map(e=>[e,kind])));
 const ENDS=new RegExp('\\.('+Object.keys(kindOf).sort((a,b)=>b.length-a.length).join('|')+')(?![\\p{L}\\p{N}_])','giu');
 const kind=name=>kindOf[path.extname(name).slice(1).toLowerCase()]||'other';
@@ -9,12 +9,14 @@ const kind=name=>kindOf[path.extname(name).slice(1).toLowerCase()]||'other';
 // Never shown, wherever they are: keys, sign-ins and saved passwords, and what other apps keep for themselves.
 const secret=name=>/\.(pem|key|p8|p12|pfx|ppk|kdbx|jks|keystore|ovpn|mobileconfig)$|^id_(rsa|dsa|ecdsa|ed25519)\b|^env(\.|$)|\.env(\.[\w-]+)?$|^\.?(client_secret|service[-_]?account|credentials|netrc|npmrc|pypirc|pgpass|git-credentials|htpasswd)|^\.claude\.json|^(auth|tokens?|cookies?)\.(json|txt|db|sqlite)$|(recovery|backup)[-_ ]?codes?|passwords?\b.*\.(txt|csv|json|md|xlsx?|numbers)$/i.test(name);
 const PRIVATE=/\/(\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.azure|\.password-store|\.git)(\/|$)|\/\.config\/(gh|gcloud|op|rclone|configstore)(\/|$)|\/\.local\/share\/agent-deck-phone\/(?!photos\/)|\/Library\/(?!Logs\/|LaunchAgents\/)/i;
+// What the phone sent itself can always be looked at there.
+const sent=p=>p.startsWith(UPLOADS+'/');
 const within=(p,rooms)=>rooms.some(r=>p.startsWith(r)),ROOMS=[home+'/','/private/tmp/','/tmp/'];
 const hidden=p=>p.split('/').some(part=>part.startsWith('.')&&part!=='.worktrees');
 function open(name){
   const full=path.resolve(String(name||'').replace(/^~(?=\/)/,home));
-  if(!within(full,ROOMS)||PRIVATE.test(full)||secret(path.basename(full)))return null;
-  try{const info=fs.statSync(full,{throwIfNoEntry:false});if(!info?.isFile())return null;const real=fs.realpathSync(full);if(!within(real,[...ROOMS,'/opt/homebrew/','/Volumes/'])||PRIVATE.test(real)||secret(path.basename(real)))return null;return {path:full,real,size:info.size,at:info.mtimeMs};}catch{return null;}
+  if(!within(full,ROOMS)||PRIVATE.test(full)||(!sent(full)&&secret(path.basename(full))))return null;
+  try{const info=fs.statSync(full,{throwIfNoEntry:false});if(!info?.isFile())return null;const real=fs.realpathSync(full);if(!within(real,[...ROOMS,'/opt/homebrew/','/Volumes/'])||PRIVATE.test(real)||(!sent(real)&&secret(path.basename(real))))return null;return {path:full,real,size:info.size,at:info.mtimeMs};}catch{return null;}
 }
 // The phone opens only what it was shown: a file in the two folders below or one a chat
 // names. Each comes with a key made here, and nothing opens without it.
@@ -26,7 +28,7 @@ function sign(full){
 function given(name,key){
   const f=open(name);if(!f)return null;
   const want=Buffer.from(sign(f.path)),got=Buffer.from(String(key||''));
-  return f.path.startsWith(UPLOADS+'/')||(got.length===want.length&&crypto.timingSafeEqual(got,want))?f:null;
+  return sent(f.path)||(got.length===want.length&&crypto.timingSafeEqual(got,want))?f:null;
 }
 const card=f=>({path:f.path,key:sign(f.path),name:path.basename(f.path),kind:kind(f.path),size:f.size});
 
@@ -105,7 +107,7 @@ function mentioned(text,where,exact){
   }
   return out;
 }
-const cards=found=>{const out=new Map();for(const {file,card:shown} of found)if(shown&&!file.path.startsWith(UPLOADS+'/'))out.set(file.path,card(file));return [...out.values()];};
+const cards=found=>{const out=new Map();for(const {file,card:shown} of found)if(shown&&!sent(file.path))out.set(file.path,card(file));return [...out.values()];};
 // Every path a message names, as it is written there: in code, as a link or in passing, with the line it points at.
 const LINE=/(?::(\d+)(?:[:-]\d+)?|#L(\d+)(?:-L?\d+)?)$/,PLAIN=/^(Makefile|Dockerfile|LICENSE|README|Procfile|Gemfile|Podfile)$/;
 function refs(text,where,found){
@@ -244,5 +246,23 @@ function part(req,res,key,name){
   if(!type||!fs.existsSync(full))return false;
   return stream(req,res,{real:full,size:fs.statSync(full).size},{'content-type':type,'cache-control':'private, max-age=86400','content-security-policy':"sandbox allow-same-origin; default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'"});
 }
+// ---- Taking one from the phone -------------------------------------------
+// Under the name it had there, made safe to write in a message: a word that starts with @ or $
+// would open a menu in the chat.
+function named(said){
+  const name=path.basename(String(said||'').normalize('NFC').replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069\\/:]+/gu,'_').replace(/\s+/g,' ').replace(/(^| )[@$]+/g,'$1').trim());
+  if(/^\.*$/.test(name))return 'file';
+  const end=path.extname(name).slice(0,20);let stem=[...name.slice(0,name.length-path.extname(name).length)];
+  while(Buffer.byteLength(stem.join('')+end)>180)stem.pop();
+  return stem.join('')+end;
+}
+// Written as it arrives, so its size does not matter as long as the Mac has room for it.
+async function receive(req,said){
+  const size=Number(req.headers['content-length'])||0;fs.mkdirSync(UPLOADS,{recursive:true,mode:0o700});
+  const {bavail,bsize}=fs.statfsSync(UPLOADS);if(size>bavail*bsize-(1<<30))throw new Error('ENOSPC');
+  const folder=UPLOADS+'/'+new Date().toISOString().slice(0,19).replace(/[-:]/g,'').replace('T','-')+'-'+crypto.randomBytes(2).toString('hex'),full=folder+'/'+named(said);
+  fs.mkdirSync(folder,{mode:0o700});
+  try{await pipeline(req,fs.createWriteStream(full,{flags:'wx',mode:0o600}));return full;}catch(error){fs.rmSync(folder,{recursive:true,force:true});throw error;}
+}
 function tidy(){for(const folder of [UPLOADS,PREVIEWS])try{for(const f of fs.readdirSync(folder))if(Date.now()-fs.statSync(folder+'/'+f).mtimeMs>14*86400000)fs.rmSync(folder+'/'+f,{recursive:true,force:true});}catch{}}
-module.exports={UPLOADS,folder,mark,used,all,serve,about,part,tidy};
+module.exports={receive,folder,mark,used,all,serve,about,part,tidy};

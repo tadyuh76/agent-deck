@@ -111,7 +111,7 @@ Your whole deck in a small app on your phone, over [Tailscale](https://tailscale
 3. Install Tailscale on your phone with the same account, then scan the code.
 4. Add the page to your home screen to open it like an app and get notifications.
 
-- **Everything a panel does:** read a chat as it works, reply, send photos, answer its questions, stop it, move it to another account, or start a new one.
+- **Everything a panel does:** read a chat as it works, reply, send files of any kind, answer its questions, stop it, move it to another account, or start a new one.
 - **Told when it matters:** while you are away from the Mac, a notification says when a chat needs you or has finished.
 - **Model and effort:** tap a chat's title to change either for that chat only, or pick both when you start one.
 - **Terminal:** it takes your phone's size while you use it there, and the Mac's again when you type on the Mac.

@@ -6,7 +6,7 @@ import {back,call,go,keep,useFeed,usePlace} from './net';
 import {AccountList,Bar,useAccounts} from './accounts';
 import {Browse,FileView} from './file';
 import {Tuner,effortName,useModels,type Choice} from './tune';
-import {Chat,firsts,Grow,Menu,PhotoButton,PhotoRow,ScreenView,merge,usePhotos,withPhotos,type ChatData} from './chat';
+import {Chat,firsts,Grow,Menu,FileButton,FileRow,ScreenView,merge,useFiles,withFiles,type ChatData} from './chat';
 
 type Row={id:string,title:string,account:{slot:string,name:string,provider:string,color:string},tool:string,folder:string,state:string,text:string,by:string,activity:string,at:number,since:number,tab:string};
 type Tab={id:string,name:string,chats:string[],folders:{path:string,name:string}[]};
@@ -54,7 +54,7 @@ const at=(box:HTMLInputElement|null)=>box?.focus();
 function New({tabs,hash}:{tabs:Tab[],hash:string}){
   const [tab,setTab]=useState(()=>keep.get('tab')),inTab=tabs.find(t=>t.id===tab);
   const [value]=useAccounts(),[text,setText]=useState(()=>keep.get('draft-new')),[folder,setFolder]=useState(()=>keep.get('folder-'+keep.get('tab'))),[slot,setSlot]=useState(''),[busy,setBusy]=useState(false),[q,setQ]=useState<string|null>(null),[found,setFound]=useState<any[]>([]);
-  const {photos,add,remove,ready}=usePhotos(),write=(v:string)=>{setText(v);keep.set('draft-new',v);};
+  const {files,add,remove,again,ready}=useFiles(),write=(v:string)=>{setText(v);keep.set('draft-new',v);};
   // The tab's own folders come first; the one used there last is picked.
   const near=inTab?.folders||[],folders=[...near,...(value?.folders||[]).filter((f:any)=>!near.some(n=>n.path===f.path))],dir=folder||folders[0]?.path||'',kinds=[...new Set((value?.accounts||[]).map((a:any)=>a.provider))] as string[],[kind,setKind]=useState(()=>keep.get('provider')||'claude'),provider=kinds.includes(kind)?kind:kinds[0],mine=(value?.accounts||[]).filter((a:any)=>a.provider===provider),account=mine.find((a:any)=>a.slot===slot)||mine.find((a:any)=>a.best)||mine[0];
   const models=useModels(account?.slot),[choice,setChoice]=useState<Choice>({}),chosen=[models?.find(m=>m.value===choice.model)?.label,choice.effort&&effortName(choice.effort)].filter(Boolean).join(' ');
@@ -62,7 +62,7 @@ function New({tabs,hash}:{tabs:Tab[],hash:string}){
   useEffect(()=>{if(q===null)return;const t=setTimeout(()=>call('folders?q='+encodeURIComponent(q)).then(r=>setFound(r.folders),failed),120);return()=>clearTimeout(t);},[q]);
   const start=async()=>{
     if(!account||busy||!ready)return;setBusy(true);
-    try{const said=withPhotos(text,photos),r=await call('chats',{folder:dir,slot:account.slot,text:said,tab:inTab?.id,...choice});if(said)firsts.set(r.id,said);keep.set('draft-new','');keep.set('folder-'+(inTab?.id||''),dir);if(keep.get('tab')&&inTab){keep.set('tab',inTab.id);dispatchEvent(new Event('tab'));}keep.set('provider',account.provider);go('/c/'+r.id,true);}catch(e){failed(e);setBusy(false);}
+    try{const said=withFiles(text,files),r=await call('chats',{folder:dir,slot:account.slot,text:said,tab:inTab?.id,...choice});if(said)firsts.set(r.id,said);keep.set('draft-new','');keep.set('folder-'+(inTab?.id||''),dir);if(keep.get('tab')&&inTab){keep.set('tab',inTab.id);dispatchEvent(new Event('tab'));}keep.set('provider',account.provider);go('/c/'+r.id,true);}catch(e){failed(e);setBusy(false);}
   };
   const pick=(path:string)=>{setFolder(path);setQ(null);},shown=folders.some((f:any)=>f.path===dir)||!dir?folders:[{path:dir,name:dir.split('/').pop()},...folders];
   return <div class="page new-chat">
@@ -78,8 +78,8 @@ function New({tabs,hash}:{tabs:Tab[],hash:string}){
     {hash==='model'&&<Sheet title="Model and effort"><Tuner start list={models} model={choice.model} effort={choice.effort} change={setChoice}/></Sheet>}
     <div class="dock" onMouseDown={hold}>
       <div class="chips" aria-label="Folder">{shown.slice(0,7).map((f:any)=><button class="chip" aria-pressed={f.path===dir} onClick={()=>pick(f.path)}><Icon name="folder" size={15} tone={folderColor(f.name)}/>{f.name}</button>)}<button class="chip" aria-pressed={q!==null} onClick={()=>setQ(q===null?'':null)}><Icon name="search" size={15}/>Other</button></div>
-      <PhotoRow photos={photos} remove={remove}/>
-      <div class="composer"><PhotoButton add={add}/><Grow value={text} set={write} placeholder="Message (optional)" send={()=>void start()} paste={add}/><button class="primary" disabled={!account||busy||!ready} onClick={start}>{busy?<Spin/>:'Start'}</button></div>
+      <FileRow files={files} remove={remove} again={again}/>
+      <div class="composer"><FileButton add={add}/><Grow value={text} set={write} placeholder="Message (optional)" send={()=>void start()} paste={add}/><button class="primary" disabled={!account||busy||!ready} onClick={start}>{busy?<Spin/>:'Start'}</button></div>
     </div>
   </div>;
 }
@@ -160,8 +160,8 @@ function App(){
   const check=()=>call('me').then(m=>{setMe(m);setMissed(false);},()=>setMissed(true));
   useEffect(()=>{void check();const out=()=>setMe({paired:false});addEventListener('unpaired',out);
     navigator.serviceWorker?.register('/sw.js').catch(()=>{});
-    // A newer app takes over at once outside a chat, or else when this one is out of sight; never over something half typed.
-    let newer=false;const renew=()=>{if(newer&&(document.visibilityState==='hidden'||!location.pathname.startsWith('/c/'))&&![...document.querySelectorAll('input,textarea')].some(f=>(f as HTMLInputElement).value))location.reload();};if(navigator.serviceWorker?.controller)navigator.serviceWorker.addEventListener('controllerchange',()=>{newer=true;renew();});
+    // A newer app takes over at once outside a chat, or else when this one is out of sight; never over something half typed or files being picked.
+    let newer=false;const renew=()=>{if(newer&&(document.visibilityState==='hidden'||!location.pathname.startsWith('/c/'))&&!document.querySelector('.attached,input[data-picking]')&&![...document.querySelectorAll('input,textarea')].some(f=>(f as HTMLInputElement).value))location.reload();};if(navigator.serviceWorker?.controller)navigator.serviceWorker.addEventListener('controllerchange',()=>{newer=true;renew();});
     document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')renew();});
     const opened=(e:MessageEvent)=>{if(e.data?.open)go(e.data.open);};navigator.serviceWorker?.addEventListener('message',opened);
     const from=(url:string)=>{setImage(url);history.pushState({in:true,image:true},'',location.pathname+location.hash);};onImage(from);

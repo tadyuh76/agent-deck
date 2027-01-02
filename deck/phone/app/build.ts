@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 const root=import.meta.dir,out=root+'/../dist',mods=root+'/../node_modules';
 const mingcute=JSON.parse(readFileSync(mods+'/@iconify-json/mingcute/icons.json','utf8')).icons;
 const use:{[k:string]:string}={back:'left-line',more:'more-1-line',add:'add-line',up:'arrow-up-line',down:'down-line',right:'right-line',search:'search-line',limits:'dashboard-2-line',settings:'settings-3-line',stop:'stop-fill',
-  terminal:'terminal-line',file:'file-line',edit:'edit-2-line',globe:'globe-line',agent:'robot-line',tool:'tool-line',question:'question-line',plan:'list-check-line',image:'pic-line',check:'check-line',close:'close-line',folder:'folder-fill',files:'folder-line',
+  terminal:'terminal-line',file:'file-line',edit:'edit-2-line',globe:'globe-line',agent:'robot-line',tool:'tool-line',question:'question-line',plan:'list-check-line',image:'pic-line',attach:'attachment-2-line',check:'check-line',close:'close-line',folder:'folder-fill',files:'folder-line',
   mac:'laptop-line',phone:'cellphone-line',warning:'alert-line',bell:'notification-line',swap:'transfer-line',unlink:'unlink-line',keyboard:'keyboard-line',latest:'arrow-down-line',down:'down-line',history:'history-line',refresh:'refresh-2-line',error:'close-circle-line',power:'power-line',draft:'quill-pen-line',play:'play-fill',reply:'corner-down-right-line',enter:'corner-down-left-line',copy:'copy-2-line',
   save:'download-2-line',pdf:'pdf-line',sheet:'xls-line',doc:'doc-line',slides:'ppt-line',video:'video-line',audio:'music-line',archive:'file-zip-line'};
 const icons=Object.fromEntries(Object.entries(use).map(([k,v])=>{if(!mingcute[v])throw new Error('No icon '+v);

@@ -2,10 +2,10 @@
 import {memo} from 'preact/compat';
 import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'preact/hooks';
 import {Diff,Icon,Logo,Sheet,Spin,Text,ago,copy,diffHtml,failed,fileUrl,hold,openFile,type Ref,toast,tones,viewImage} from './parts';
-import {back,call,go,keep} from './net';
+import {back,call,go,keep,upload} from './net';
 import {AccountList} from './accounts';
 import {Tuner,effortName,find,modelName,useModels,type Choice} from './tune';
-import {Docs,FileList,type Doc} from './file';
+import {Docs,FileIcon,FileList,sent,type Doc} from './file';
 
 export type Item={id:string,kind:string,text?:string,at?:number,icon?:string,title?:string,detail?:string,done?:boolean,ok?:boolean,added?:number,removed?:number,images?:number,questions?:any[],answers?:{question:string,answer:string}[],plan?:string,tone?:string,command?:boolean,files?:Doc[],refs?:Record<string,Ref>};
 export type ChatData={id:string,items:Item[],more:boolean,state:any,gone?:boolean};
@@ -17,13 +17,15 @@ export function merge(old:ChatData|null,news:any):ChatData{
   else if(news.items){const map=new Map(news.items.map((i:Item)=>[i.id,i]));items=items.map(i=>{const n=map.get(i.id) as Item;if(n)map.delete(i.id);return n||i;});items=[...items,...map.values() as any];}
   return {id:news.id,items,more,state:news.state||old.state};
 }
-const PHOTO=/(?:^|\s)(\/\S*\/agent-deck-phone\/photos\/[\w-]+\.(?:jpg|png|webp|gif|pdf))/g;
+// Files sent from the phone, as a message names them: one to a line, or one after another where the lines were joined.
+const SENT=/(?:^|\s)(\/\S*\/agent-deck-phone\/photos\/.+?)(?=\s+\/\S*\/agent-deck-phone\/photos\/|\s*$)/gm,PICTURE=/\.(png|jpe?g|webp|gif)$/i;
 
 function Said({item,chat}:{item:Item,chat:string}){
-  const photos=[...(item.text||'').matchAll(PHOTO)].map(m=>m[1]),text=(item.text||'').replace(PHOTO,'').replace(/^Look at this:\s*$/,'').trim();
+  const paths=[...(item.text||'').matchAll(SENT)].map(m=>m[1]),photos=paths.filter(p=>PICTURE.test(p)),others=paths.filter(p=>!PICTURE.test(p)).map(sent),text=(item.text||'').replace(SENT,'').replace(/^Look at this:\s*$/,'').trim();
   const [open,setOpen]=useState(false),long=text.length>900||text.split('\n').length>14;
   return <div class="said">
-    {(photos.length>0||Boolean(item.images))&&<div class="photos">{photos.map(p=>/\.pdf$/.test(p)?<button class="pdf" onClick={()=>openFile({path:p})}><Icon name="file"/>PDF</button>:<img loading="lazy" src={fileUrl({path:p})} onClick={()=>viewImage(fileUrl({path:p}))} alt="Photo"/>)}{!photos.length&&Array.from({length:item.images||0},(_,n)=><img loading="lazy" src={`/api/chats/${chat}/image/${encodeURIComponent(item.id)}/${n}`} onClick={e=>viewImage((e.target as HTMLImageElement).src)} alt="Photo"/>)}</div>}
+    {(photos.length>0||Boolean(item.images))&&<div class="photos">{photos.map(p=><img loading="lazy" src={fileUrl({path:p})} onClick={()=>viewImage(fileUrl({path:p}))} alt="Photo"/>)}{!photos.length&&Array.from({length:item.images||0},(_,n)=><img loading="lazy" src={`/api/chats/${chat}/image/${encodeURIComponent(item.id)}/${n}`} onClick={e=>viewImage((e.target as HTMLImageElement).src)} alt="Photo"/>)}</div>}
+    {others.length>0&&<Docs files={others}/>}
     {text&&<div class={'bubble'+(item.command?' command':'')+(long&&!open?' cut':'')}>{text}</div>}
     {long&&<button class="link" onClick={()=>setOpen(!open)}>{open?'Less':'More'}</button>}
     {item.files&&<Docs files={item.files}/>}
@@ -104,28 +106,40 @@ function Question({id,dialog,wait}:{id:string,dialog:any,wait:(v:boolean)=>void}
   </section>;
 }
 
-async function shrink(file:File):Promise<Blob>{
-  if(!/^image\//.test(file.type)||file.type==='image/gif')return file;
+// A photo goes at the size a chat can take in; anything else goes as it is.
+async function shrink(file:File):Promise<{blob:Blob,name:string}>{
+  const same={blob:file,name:file.name||'file'};
+  if(!/^image\//.test(file.type)||/gif|svg/.test(file.type))return same;
   try{
     const bitmap=await createImageBitmap(file),scale=Math.min(1,2200/Math.max(bitmap.width,bitmap.height));
-    if(scale===1&&/png|webp/.test(file.type)&&file.size<2e6)return file;
+    if(scale===1&&/png|webp/.test(file.type)&&file.size<2e6)return same;
     const canvas=document.createElement('canvas');canvas.width=Math.round(bitmap.width*scale);canvas.height=Math.round(bitmap.height*scale);canvas.getContext('2d')!.drawImage(bitmap,0,0,canvas.width,canvas.height);
-    return await new Promise(r=>canvas.toBlob(b=>r(b||file),'image/jpeg',.88));
-  }catch{return file;}
+    const blob=await new Promise<Blob|null>(r=>canvas.toBlob(r,'image/jpeg',.88));return blob?{blob,name:same.name.replace(/\.\w+$/,'')+'.jpg'}:same;
+  }catch{return same;}
 }
-export type Photo={id:number,url:string,path?:string,pdf?:boolean};
-// Photos picked on the phone, on their way to the Mac.
-export function usePhotos(){
-  const [photos,set]=useState<Photo[]>([]),count=useRef(0);
-  const add=async(files:FileList|File[]|null)=>{for(const file of Array.from(files||[]).slice(0,8)){
-    const id=++count.current,url=URL.createObjectURL(file);set(l=>[...l,{id,url,pdf:file.type==='application/pdf'}]);
-    try{const blob=await shrink(file),{path}=await call('photo',blob,blob.type||file.type);set(l=>l.map(p=>p.id===id?{...p,path}:p));}catch(e){failed(e);set(l=>l.filter(p=>p.id!==id));}
-  }};
-  return {photos,add,remove:(id:number)=>set(l=>l.filter(p=>p.id!==id)),clear:()=>set([]),ready:photos.every(p=>p.path)};
+export type Attached={id:number,file:File,url:string,path?:string,part:number,failed?:boolean};
+// Files picked on the phone, on their way to the Mac one after another.
+export function useFiles(){
+  const [files,set]=useState<Attached[]>([]),count=useRef(0),line=useRef(Promise.resolve()),stops=useRef(new Map<number,AbortController>());
+  const change=(id:number,value:Partial<Attached>)=>set(l=>l.map(f=>f.id===id?{...f,...value}:f));
+  const put=({id,file}:Attached)=>{
+    const stop=new AbortController();stops.current.set(id,stop);change(id,{failed:false,part:0});
+    line.current=line.current.then(async()=>{
+      if(stop.signal.aborted)return;
+      try{const {blob,name}=await shrink(file);if(stop.signal.aborted)return;change(id,await upload(blob,name,part=>change(id,{part}),stop.signal));}
+      catch(e){if(!stop.signal.aborted){failed(e);change(id,{failed:true});}}
+    });
+  };
+  const add=(picked:FileList|File[]|null)=>{const fresh=Array.from(picked||[]).map(file=>({id:++count.current,file,url:PICTURE.test(file.name)?URL.createObjectURL(file):'',part:0}));set(l=>[...l,...fresh]);fresh.forEach(put);};
+  useEffect(()=>()=>stops.current.forEach(s=>s.abort()),[]);
+  return {files,add,again:put,remove:(id:number)=>{stops.current.get(id)?.abort();set(l=>l.filter(f=>f.id!==id));},set,ready:files.every(f=>f.path)};
 }
-export function PhotoRow({photos,remove}:{photos:Photo[],remove:(id:number)=>void}){return photos.length?<div class="attached">{photos.map(p=><div>{p.pdf?<span class="pdf"><Icon name="file"/></span>:<img src={p.url} alt="Photo"/>}{!p.path&&<Spin size={18}/>}<button aria-label="Remove" onClick={()=>remove(p.id)}><Icon name="close" size={12}/></button></div>)}</div>:null;}
-export function PhotoButton({add}:{add:(f:FileList|null)=>void}){const input=useRef<HTMLInputElement>(null);return <><button type="button" class="tap" aria-label="Add a photo" onClick={()=>input.current?.click()}><Icon name="image"/></button><input ref={input} type="file" accept="image/*,application/pdf" multiple hidden onChange={e=>{const t=e.target as HTMLInputElement;add(t.files);t.value='';}}/></>;}
-export const withPhotos=(text:string,photos:Photo[])=>photos.length?(text.trim()||'Look at this:')+'\n\n'+photos.map(p=>p.path).join('\n'):text.trim();
+export function FileRow({files,remove,again}:{files:Attached[],remove:(id:number)=>void,again:(f:Attached)=>void}){return files.length?<div class="attached">{files.map(f=><div key={f.id} class={f.failed?'lost':f.path?'':'going'}>
+  {f.url?<img src={f.url} alt={f.file.name}/>:<span class="named">{f.failed?<Icon name="refresh" size={24} tone="var(--bad)"/>:<FileIcon kind={sent(f.file.name).kind}/>}<b>{f.file.name}</b></span>}
+  {f.failed?<button class="again" aria-label="Try again" onClick={()=>again(f)}>{f.url&&<Icon name="refresh" size={24}/>}</button>:!f.path&&<i class="meter" style={{'--v':f.part*100+'%'} as any}/>}
+  <button class="remove" aria-label="Remove" onClick={()=>remove(f.id)}><Icon name="close" size={12}/></button></div>)}</div>:null;}
+export function FileButton({add}:{add:(f:FileList|null)=>void}){const input=useRef<HTMLInputElement>(null);return <><button type="button" class="tap" aria-label="Add files" onClick={()=>{input.current!.dataset.picking='';input.current!.click();}}><Icon name="attach"/></button><input ref={input} type="file" multiple hidden onCancel={e=>{delete (e.target as HTMLInputElement).dataset.picking;}} onChange={e=>{const t=e.target as HTMLInputElement;delete t.dataset.picking;add(t.files);t.value='';}}/></>;}
+export const withFiles=(text:string,files:Attached[])=>files.length?(text.trim()||'Look at this:')+'\n\n'+files.map(f=>f.path).join('\n'):text.trim();
 export function Grow({value,set,placeholder,send,paste}:{value:string,set:(v:string)=>void,placeholder:string,send?:()=>void,paste?:(f:File[])=>void}){
   const ref=useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(()=>{const t=ref.current!;t.style.height='auto';t.style.height=t.scrollHeight+'px';},[value]);
@@ -139,7 +153,7 @@ type Sending={key:number,text:string,at:number};
 export const firsts=new Map<string,string>();
 export function Chat({id,data,hash,known}:{id:string,data:ChatData|null,hash:string,known?:any}){
   const [text,setText]=useState(()=>keep.get('draft-'+id)),[sending,setSending]=useState<Sending[]>(()=>{const first=firsts.get(id);firsts.delete(id);return first?[{key:1,text:first,at:Date.now()}]:[];}),[older,setOlder]=useState<Item[]>([]),[more,setMore]=useState<boolean|null>(null),[loading,setLoading]=useState(false),[stopping,setStopping]=useState(false),[fromMac,setFromMac]=useState('');
-  const {photos,add,remove,clear,ready}=usePhotos(),scroller=useRef<HTMLDivElement>(null),stick=useRef(true),height=useRef(0),[far,setFar]=useState(false);
+  const {files,add,remove,again,set:setFiles,ready}=useFiles(),scroller=useRef<HTMLDivElement>(null),stick=useRef(true),height=useRef(0),[far,setFar]=useState(false);
   const state=data?.state,items=useMemo(()=>{const have=new Set(data?.items.map(i=>i.id));return [...older.filter(i=>!have.has(i.id)),...(data?.items||[])];},[data?.items,older]),canMore=more??Boolean(data?.more);
   const write=(v:string)=>{setText(v);keep.set('draft-'+id,v);};
   // Messages on their way, until the chat itself shows them.
@@ -152,12 +166,12 @@ export function Chat({id,data,hash,known}:{id:string,data:ChatData|null,hash:str
     try{const r=await call('chats/'+id+'/older?before='+encodeURIComponent(items[0].id));height.current=scroller.current?.scrollHeight||0;stick.current=false;setOlder(o=>{const have=new Set(o.map(i=>i.id));return [...r.items.filter((i:Item)=>!have.has(i.id)),...o];});setMore(r.more);}catch(e){failed(e);}finally{setLoading(false);}
   },[id,items,loading]);
   const scrolled=()=>{const s=scroller.current!,gap=s.scrollHeight-s.scrollTop-s.clientHeight;stick.current=gap<60;setFar(gap>500);if(s.scrollTop<300&&canMore&&!loading)void loadOlder();};
-  const send=async(said=withPhotos(text,photos),typed=true)=>{
+  const send=async(said=withFiles(text,files),typed=true)=>{
     if(state?.dialog){(document.activeElement as HTMLElement|null)?.blur();return;}
     if(!said||(typed&&!ready))return;
-    const entry={key:Date.now(),text:said,at:Date.now()},before=text;setSending(l=>[...l,entry]);stick.current=true;if(typed){write('');clear();}navigator.vibrate?.(8);
+    const entry={key:Date.now(),text:said,at:Date.now()},before=text,had=files;setSending(l=>[...l,entry]);stick.current=true;if(typed){write('');setFiles([]);}navigator.vibrate?.(8);
     try{const r=await call('chats/'+id+'/send',{text:said});if(r.draft)setFromMac(r.draft);}
-    catch(e){failed(e);setSending(l=>l.filter(s=>s.key!==entry.key));if(typed)write(before||said);}
+    catch(e){failed(e);setSending(l=>l.filter(s=>s.key!==entry.key));if(typed){write(before);setFiles(had);}}
   };
   const stop=async()=>{setStopping(true);try{await call('chats/'+id+'/stop',{});}catch(e){failed(e);setStopping(false);}};
   const blocks=useMemo(()=>{const out:({one:Item}|{steps:Item[]})[]=[];for(const i of items){const step=i.kind==='tool'&&!i.answers&&!i.plan;const last=out[out.length-1] as any;if(step){if(last?.steps)last.steps.push(i);else out.push({steps:[i]});}else out.push({one:i});}return out;},[items]);
@@ -185,12 +199,12 @@ export function Chat({id,data,hash,known}:{id:string,data:ChatData|null,hash:str
       <div class="dock" hidden={Boolean(asks)&&!typing} onMouseDown={hold} onFocusIn={e=>{if(box(e))setTyping(true);}} onFocusOut={e=>{if(box(e))setTyping(false);}}>
         {asks&&<button class="chip asks" onClick={answer}><Icon name="question" size={16}/><span>{asks.title||asks.question}</span><b>Answer</b></button>}
         {state?.working&&<div class="activity"><Spin size={13}/><span class="grow">{state.activity||'Working'}</span></div>}
-        {state?.live&&!state.working&&state.suggestion&&!text&&!photos.length&&<button class="chip suggest" onClick={()=>write(state.suggestion)}><Icon name="reply" size={15}/><span>{state.suggestion}</span></button>}
+        {state?.live&&!state.working&&state.suggestion&&!text&&!files.length&&<button class="chip suggest" onClick={()=>write(state.suggestion)}><Icon name="reply" size={15}/><span>{state.suggestion}</span></button>}
         {(fromMac||state?.draft)&&!text&&<button class="chip suggest" onClick={()=>{write(fromMac||state.draft);setFromMac('');}}><Icon name="draft" size={15}/><span>{fromMac||state.draft}</span></button>}
-        <PhotoRow photos={photos} remove={remove}/>
-        <div class="composer"><PhotoButton add={add}/><Grow value={text} set={write} placeholder={!state?'Message':state.live?'Message':'Message to continue'} send={()=>void send()} paste={add}/>
-          {state?.working&&!text.trim()&&!photos.length?<button class="send stop" aria-label="Stop" disabled={stopping} onClick={stop}>{stopping?<Spin/>:<Icon name="stop" size={18}/>}</button>
-            :<button class="send" aria-label="Send" disabled={(!text.trim()&&!photos.length)||!ready} onClick={()=>void send()}><Icon name="up"/></button>}
+        <FileRow files={files} remove={remove} again={again}/>
+        <div class="composer"><FileButton add={add}/><Grow value={text} set={write} placeholder={!state?'Message':state.live?'Message':'Message to continue'} send={()=>void send()} paste={add}/>
+          {state?.working&&!text.trim()&&!files.length?<button class="send stop" aria-label="Stop" disabled={stopping} onClick={stop}>{stopping?<Spin/>:<Icon name="stop" size={18}/>}</button>
+            :<button class="send" aria-label="Send" disabled={(!text.trim()&&!files.length)||!ready} onClick={()=>void send()}><Icon name="up"/></button>}
         </div>
       </div>
     </>}
